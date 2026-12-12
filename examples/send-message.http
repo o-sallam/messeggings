@@ -1,0 +1,59 @@
+### Facebook Messenger API Examples
+### استخدم هذا الملف مع REST Client extension في VS Code
+### أو انسخ الـ curl commands مباشرة
+
+### 1. Health Check
+GET http://localhost:5000/api/messages/health
+
+###
+
+### 2. إرسال رسالة بسيطة
+POST http://localhost:5000/api/messages/send
+Content-Type: application/json
+
+{
+  "recipientId": "100012345678901",
+  "message": "مرحباً! 👋 هذه رسالة اختبارية من API",
+  "timeoutSeconds": 60
+}
+
+###
+
+### 3. إرسال رسالة من صفحة (Page)
+POST http://localhost:5000/api/messages/send
+Content-Type: application/json
+
+{
+  "pageId": "123456789012345",
+  "recipientId": "100012345678901",
+  "message": "السلام عليكم! كيف يمكنني مساعدتك اليوم؟ 😊",
+  "timeoutSeconds": 90
+}
+
+###
+
+### 4. رسالة بـ Emoji والمزيد
+POST http://localhost:5000/api/messages/send
+Content-Type: application/json
+
+{
+  "recipientId": "100012345678901",
+  "message": "عرض خاص! 🎉\n\nخصم 50% على جميع المنتجات\n\nللطلب: www.example.com",
+  "timeoutSeconds": 60
+}
+
+###
+
+### cURL Examples (للاستخدام في Terminal)
+
+# Health Check
+# curl http://localhost:5000/api/messages/health
+
+# إرسال رسالة
+# curl -X POST http://localhost:5000/api/messages/send \
+#   -H "Content-Type: application/json" \
+#   -d '{
+#     "recipientId": "100012345678901",
+#     "message": "مرحباً! 👋",
+#     "timeoutSeconds": 60
+#   }'

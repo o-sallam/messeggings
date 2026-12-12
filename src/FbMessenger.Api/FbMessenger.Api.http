@@ -1,0 +1,6 @@
+@FbMessenger.Api_HostAddress = http://localhost:5117
+
+GET {{FbMessenger.Api_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

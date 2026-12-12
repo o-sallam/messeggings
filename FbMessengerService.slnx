@@ -1,0 +1,6 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/FbMessenger.Api/FbMessenger.Api.csproj" />
+    <Project Path="src/FbMessenger.Automation/FbMessenger.Automation.csproj" />
+  </Folder>
+</Solution>
