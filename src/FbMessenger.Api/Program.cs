@@ -25,7 +25,7 @@ try
         builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
     }
 
-    // Every /api call except health needs this key in the X-Api-Key header. It is optional only in Development,
+    // Every /api call except health and info needs this key in the X-Api-Key header. It is optional only in Development,
     // so a deployed API can never run open to the internet.
     var apiKey = builder.Configuration["Api:Key"];
     if (string.IsNullOrWhiteSpace(apiKey) && !builder.Environment.IsDevelopment())
@@ -88,7 +88,8 @@ try
         {
             var path = context.Request.Path;
             var needsKey = path.StartsWithSegments("/api", StringComparison.OrdinalIgnoreCase) &&
-                           !path.Equals("/api/Messages/health", StringComparison.OrdinalIgnoreCase);
+                           !path.Equals("/api/Messages/health", StringComparison.OrdinalIgnoreCase) &&
+                           !path.Equals("/api/info", StringComparison.OrdinalIgnoreCase);
 
             if (needsKey)
             {

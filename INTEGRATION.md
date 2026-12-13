@@ -119,6 +119,26 @@ Returns the same shape as above, with `status` = `Queued`, `Sending`, `Sent` or 
 
 `GET /api/Messages/health` (no key) returns `200 { "status": "healthy", ... }`.
 
+### Version and changes
+
+`GET /api/info` (no key) says what the running API is and what changed. Check it periodically (for example once
+a day, or at startup): when `version` differs from the one you last saw, read `changelog`. Entries marked
+**Breaking** need a change on your side.
+
+```json
+{
+  "name": "Facebook Messenger API",
+  "version": "1.1.0",
+  "commit": "a3c728a",
+  "startedAtUtc": "2026-12-13T16:56:11Z",
+  "rules": { "messagesOnlyToCommenters": true, "maxSendsPerDay": 30, "gapBetweenSendsSeconds": { "min": 60, "max": 180 } },
+  "endpoints": ["POST /api/Comments/reply", "POST /api/Messages/send", "..."],
+  "changelog": [ { "version": "1.1.0", "date": "2026-12-13", "changes": ["..."] } ]
+}
+```
+
+`commit` is the deployed git commit (on Railway); `endpoints` is generated from the running code.
+
 ---
 
 ## 4. Comments: public replies and the commenters list

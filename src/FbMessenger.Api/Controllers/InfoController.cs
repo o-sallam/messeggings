@@ -1,0 +1,84 @@
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ApiExplorer;
+using FbMessenger.Automation;
+
+namespace FbMessenger.Api.Controllers;
+
+/// <summary>
+/// What this API is and what changed, for a system that integrates with it. Public (no API key), like health:
+/// poll it and compare "version" with the one you last saw. Raise Version and add a Changelog entry with every
+/// change a caller should know about.
+/// </summary>
+[ApiController]
+[Route("api/info")]
+public class InfoController : ControllerBase
+{
+    public const string Version = "1.1.0";
+
+    private static readonly object[] Changelog =
+    {
+        new
+        {
+            version = "1.1.0",
+            date = "2026-12-13",
+            changes = new[]
+            {
+                "Added POST /api/Comments/reply: public reply, as the page, to a comment on one of its posts.",
+                "Added POST /api/Comments/scan: reads a post's comments and records their authors.",
+                "Added GET /api/Comments/jobs/{jobId}, GET /api/Comments/commenters, GET /api/Comments/commenters/{recipientId}.",
+                "Breaking: POST /api/Messages/send returns 403 unless the recipient commented on a post of the page; pageId is now required."
+            }
+        },
+        new
+        {
+            version = "1.0.0",
+            date = "2026-12-12",
+            changes = new[]
+            {
+                "Private messages as a page: POST /api/Messages/send, GET /api/Messages/jobs/{jobId}.",
+                "Facebook login through /api/session."
+            }
+        }
+    };
+
+    private readonly IApiDescriptionGroupCollectionProvider _apiExplorer;
+    private readonly IConfiguration _configuration;
+
+    public InfoController(IApiDescriptionGroupCollectionProvider apiExplorer, IConfiguration configuration)
+    {
+        _apiExplorer = apiExplorer;
+        _configuration = configuration;
+    }
+
+    [HttpGet]
+    public IActionResult Get()
+    {
+        var messaging = _configuration.GetSection("Facebook:Messaging").Get<MessagingOptions>() ?? new MessagingOptions();
+        var pacing = _configuration.GetSection("Facebook:Pacing").Get<PacingOptions>() ?? new PacingOptions();
+
+        // Listed from the controllers themselves, so the list is always current.
+        var endpoints = _apiExplorer.ApiDescriptionGroups.Items
+            .SelectMany(g => g.Items)
+            .Select(d => $"{d.HttpMethod} /{d.RelativePath}")
+            .Distinct()
+            .OrderBy(e => e.Split(' ')[1])
+            .ThenBy(e => e)
+            .ToList();
+
+        return Ok(new
+        {
+            name = "Facebook Messenger API",
+            version = Version,
+            commit = Environment.GetEnvironmentVariable("RAILWAY_GIT_COMMIT_SHA") is { Length: >= 7 } sha ? sha[..7] : null,
+            startedAtUtc = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime(),
+            rules = new
+            {
+                messagesOnlyToCommenters = messaging.OnlyToCommenters,
+                maxSendsPerDay = pacing.MaxSendsPerDay,
+                gapBetweenSendsSeconds = new { min = pacing.GapMinSec, max = pacing.GapMaxSec }
+            },
+            endpoints,
+            changelog = Changelog
+        });
+    }
+}
