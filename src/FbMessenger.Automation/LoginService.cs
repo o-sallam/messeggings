@@ -43,7 +43,36 @@ public sealed class LoginService : IAsyncDisposable
     private const string CodeInputSelector =
         "input[autocomplete='one-time-code'], input[name='approvals_code'], input[name*='code' i], " +
         "input[id*='code' i], input[inputmode='numeric'], input[type='tel'], input[type='number'], " +
-        "input[type='text']:not([name='email'])";
+        "input[type='text']:not([name='email']), input:not([type]):not([name='email']), textarea, " +
+        "[contenteditable='true'], [role='textbox']";
+
+    // The label of a code box ("Code", "Enter code", "الرمز", "كود").
+    private static readonly Regex CodeLabel =
+        new(@"^\s*(enter (the |security |login )?)?code\s*$|^\s*(أدخل )?(ال)?(رمز|كود)", RegexOptions.IgnoreCase);
+
+    // Pages that only ask for a code, whatever their markup (Facebook's newer "auth_platform/codesubmit" screens).
+    private static readonly Regex CodePageUrl = new(@"codesubmit|two_factor|approvals_code", RegexOptions.IgnoreCase);
+
+    // True when the focused element (through open shadow roots) accepts typed text.
+    private const string FocusIsEditableScript = @"() => {
+      let a = document.activeElement;
+      while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+      if (!a) return false;
+      if (a.tagName === 'INPUT') return !['hidden','password','checkbox','radio','submit','button','email'].includes(a.type);
+      return a.tagName === 'TEXTAREA' || a.isContentEditable;
+    }";
+
+    // Describes the page's editable elements, for an error message when no code box is found.
+    private const string DescribeFieldsScript = @"() => {
+      const d = el => {
+        const r = el.getBoundingClientRect();
+        return `${el.tagName.toLowerCase()}[type=${el.type || ''} name=${el.name || ''} id=${el.id || ''} ` +
+          `aria-label=${el.getAttribute('aria-label') || ''} ${Math.round(r.width)}x${Math.round(r.height)}]`;
+      };
+      const fields = [...document.querySelectorAll('input:not([type=hidden]), textarea, [contenteditable], [role=textbox]')].map(d);
+      const a = document.activeElement;
+      return `fields: ${fields.join(', ') || 'none'}; focused: ${a ? d(a) : 'none'}; iframes: ${document.querySelectorAll('iframe').length}`;
+    }";
 
     // Reads the challenge page: heading, the big approval number, visible buttons, and whether a code box is shown.
     private const string InspectPageScript = @"() => {
@@ -66,8 +95,9 @@ public sealed class LoginService : IAsyncDisposable
       }
       if (size < 18) number = null;
 
-      const codeInput = [...document.querySelectorAll('input')].filter(visible).some(i =>
-        !['password','hidden','checkbox','radio','submit','search','email'].includes(i.type) && i.name !== 'email');
+      const codeInput = [...document.querySelectorAll('input, textarea, [contenteditable=""true""], [role=textbox]')]
+        .filter(visible).some(i => i.tagName !== 'INPUT' ||
+          (!['password','hidden','checkbox','radio','submit','search','email','button'].includes(i.type) && i.name !== 'email'));
       const passwordVisible = [...document.querySelectorAll('input[type=password]')].some(visible);
       const buttons = [...new Set([...document.querySelectorAll('button,[role=button],[role=link],input[type=submit]')]
         .filter(visible)
@@ -187,26 +217,46 @@ public sealed class LoginService : IAsyncDisposable
         try
         {
             var page = RequireActivePage();
-            var input = page.Locator(CodeInputSelector).Filter(new() { Visible = true }).First;
-            if (!await input.IsVisibleAsync())
+            code = code.Trim();
+
+            var input = await FindCodeBoxAsync(page);
+            if (input is not null)
             {
-                throw new InvalidOperationException("No code box is visible. Check GET /api/session/screenshot.");
+                await input.ClickAsync();
+                await input.FillAsync("");
+                await input.PressSequentiallyAsync(code, new() { Delay = Human.Between(80, 160) });
+            }
+            else if (await FocusOnCodeBoxAsync(page))
+            {
+                // The box can't be targeted (zero-sized native input, closed shadow root), but it has the focus:
+                // type with the keyboard, as a person would.
+                await page.Keyboard.TypeAsync(code, new() { Delay = Human.Between(80, 160) });
+            }
+            else
+            {
+                var fields = await page.EvaluateAsync<string>(DescribeFieldsScript);
+                throw new InvalidOperationException(
+                    $"No code box is visible. Check GET /api/session/screenshot. Page {fields}");
             }
 
-            await input.ClickAsync();
-            await input.FillAsync("");
-            await input.PressSequentiallyAsync(code.Trim(), new() { Delay = Human.Between(80, 160) });
             await Human.PauseAsync(500, 1200);
 
             var submit = page.GetByRole(AriaRole.Button, new() { NameRegex = SubmitButtonName })
                 .Filter(new() { Visible = true }).First;
             if (await submit.IsVisibleAsync())
             {
+                if (!await submit.IsEnabledAsync())
+                {
+                    var fields = await page.EvaluateAsync<string>(DescribeFieldsScript);
+                    throw new InvalidOperationException(
+                        $"Typed the code, but the submit button is still disabled: the code did not reach the box. Page {fields}");
+                }
+
                 await submit.ClickAsync();
             }
             else
             {
-                await input.PressAsync("Enter");
+                await page.Keyboard.PressAsync("Enter");
             }
 
             _logger.LogInformation("Security code submitted");
@@ -219,6 +269,54 @@ public sealed class LoginService : IAsyncDisposable
         }
 
         return await WaitWhileInProgressAsync(TimeSpan.FromSeconds(20));
+    }
+
+    /// <summary>The first visible code box, by selector, by role or by label, in the page or one of its frames.</summary>
+    private static async Task<ILocator?> FindCodeBoxAsync(IPage page)
+    {
+        foreach (var frame in page.Frames)
+        {
+            var candidates = new[]
+            {
+                frame.Locator(CodeInputSelector),
+                frame.GetByRole(AriaRole.Textbox),
+                frame.GetByRole(AriaRole.Spinbutton),
+                frame.GetByLabel(CodeLabel)
+            };
+
+            foreach (var candidate in candidates)
+            {
+                var visible = candidate.Filter(new() { Visible = true }).First;
+                if (await visible.IsVisibleAsync())
+                {
+                    return visible;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// True when the focused element takes text. If nothing editable has the focus, clicks the box's "Code" label
+    /// first, which focuses the box behind it.
+    /// </summary>
+    private static async Task<bool> FocusOnCodeBoxAsync(IPage page)
+    {
+        if (await page.EvaluateAsync<bool>(FocusIsEditableScript))
+        {
+            return true;
+        }
+
+        var label = page.GetByText(CodeLabel).Filter(new() { Visible = true }).First;
+        if (!await label.IsVisibleAsync())
+        {
+            return false;
+        }
+
+        await label.ClickAsync();
+        await Human.PauseAsync(300, 700);
+        return await page.EvaluateAsync<bool>(FocusIsEditableScript);
     }
 
     /// <summary>Clicks a visible button or link by its exact name, e.g. "Try another way" or "Trust this device".</summary>
@@ -370,7 +468,7 @@ public sealed class LoginService : IAsyncDisposable
                 "Check GET /api/session/screenshot, then start the login again or click a button.",
                 buttons: buttons, url: url);
         }
-        else if (codeInput)
+        else if (codeInput || CodePageUrl.IsMatch(url))
         {
             SetStatus(LoginState.CodeRequired,
                 $"Facebook asks for a code{Describe(heading)}. Send it with POST /api/session/code.",

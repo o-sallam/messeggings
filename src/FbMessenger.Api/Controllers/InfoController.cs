@@ -13,10 +13,20 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.1.0";
+    public const string Version = "1.1.1";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.1.1",
+            date = "2026-12-13",
+            changes = new[]
+            {
+                "Login: Facebook's email-code screen (auth_platform/codesubmit) now reports CodeRequired, and POST /api/session/code can enter the code there.",
+                "Login: when no code box is found, the error lists the page's fields, to diagnose new screens."
+            }
+        },
         new
         {
             version = "1.1.0",

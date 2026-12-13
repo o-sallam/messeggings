@@ -226,11 +226,12 @@ public class SessionManager
         return SessionCookies.All(name => cookies.Any(c => c.Name == name));
     }
 
-    /// <summary>True for the login page and for security challenges (checkpoint, two-step verification).</summary>
+    /// <summary>True for the login page and for security challenges (checkpoint, two-step verification, auth_platform).</summary>
     internal static bool IsLoginOrChallenge(string url) =>
         url.Contains("/login", StringComparison.OrdinalIgnoreCase) ||
         url.Contains("/checkpoint", StringComparison.OrdinalIgnoreCase) ||
         url.Contains("two_step_verification", StringComparison.OrdinalIgnoreCase) ||
+        url.Contains("/auth_platform", StringComparison.OrdinalIgnoreCase) ||
         url.Contains("two_factor", StringComparison.OrdinalIgnoreCase);
 
     internal static async Task<IPage> GetPageAsync(IBrowserContext context) =>
