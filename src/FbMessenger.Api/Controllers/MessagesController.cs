@@ -41,7 +41,8 @@ public class MessagesController : ControllerBase
             return BadRequest(new { error = "message is required" });
         }
 
-        request.PageId = request.PageId.Trim();
+        // No pageId: the default page (Facebook:DefaultPageId) if one is set, else the personal account.
+        request.PageId = string.IsNullOrWhiteSpace(request.PageId) ? _automation.DefaultPageId ?? string.Empty : request.PageId.Trim();
         request.RecipientId = request.RecipientId.Trim();
 
         try

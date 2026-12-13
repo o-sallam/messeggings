@@ -2,10 +2,16 @@ namespace FbMessenger.Api.Models;
 
 public class ReplyToCommentRequest
 {
-    /// <summary>The page's numeric ID. The reply is posted as this page, on one of its own posts.</summary>
+    /// <summary>
+    /// The page's numeric ID. The reply is posted as this page, on one of its own posts. Optional:
+    /// Facebook:DefaultPageId is used when empty.
+    /// </summary>
     public string PageId { get; set; } = string.Empty;
 
-    /// <summary>The post's ID: numeric, "pfbid...", or the Graph API form "{pageId}_{postId}".</summary>
+    /// <summary>
+    /// The post: postId from GET /api/Posts, a numeric post ID, a reel/video ID, "pfbid...", the Graph API form
+    /// "{pageId}_{postId}", or the post's URL.
+    /// </summary>
     public string PostId { get; set; } = string.Empty;
 
     /// <summary>The comment's ID: numeric, or the Graph API form "{postId}_{commentId}".</summary>
@@ -17,7 +23,10 @@ public class ReplyToCommentRequest
 
 public class ScanCommentsRequest
 {
+    /// <summary>The page's numeric ID. Optional: Facebook:DefaultPageId is used when empty.</summary>
     public string PageId { get; set; } = string.Empty;
+
+    /// <summary>Any form accepted by the reply's postId (ID from GET /api/Posts, reel/video ID, URL, ...).</summary>
     public string PostId { get; set; } = string.Empty;
 
     /// <summary>Stop after this many comments (1-500).</summary>

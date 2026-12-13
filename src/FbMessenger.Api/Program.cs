@@ -57,6 +57,7 @@ try
     // Automation: one browser profile, shared by sends and API logins.
     builder.Services.AddSingleton<SessionManager>();
     builder.Services.AddSingleton(sp => new CommenterRegistry(sp.GetRequiredService<SessionManager>().StateDir));
+    builder.Services.AddSingleton(sp => new PostStore(sp.GetRequiredService<SessionManager>().StateDir));
     builder.Services.AddSingleton<FacebookAutomation>();
     builder.Services.AddSingleton<LoginService>();
     builder.Services.AddSingleton<JobQueue>();

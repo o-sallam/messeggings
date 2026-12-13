@@ -6,8 +6,9 @@ On a server there is no screen, so the Facebook login runs through the API (see 
 ## 1. Create the service
 
 1. Push the repo to GitHub and create a Railway project from it. Railway reads `railway.json` and builds the `Dockerfile`.
-2. **Add a Volume mounted at `/data`.** It holds the browser profile (your Facebook login), the daily send count and
-   error screenshots. Without it, every redeploy logs you out.
+2. **Add a Volume mounted at `/data`.** It holds the browser profile (your Facebook login), the daily send count,
+   the commenters list, the saved posts and comments, and the diagnostic screenshots. Without it, every redeploy
+   logs you out.
 3. **Set the variable `Api__Key`** to a long random string (for example `openssl rand -hex 32`).
    The app refuses to start without it. Every `/api` call except `/api/Messages/health` needs the header `X-Api-Key`.
 4. Keep the service at **one replica**: only one browser can use the profile at a time.
@@ -15,6 +16,7 @@ On a server there is no screen, so the Facebook login runs through the API (see 
 
 Everything else is set in the image: `Facebook__StateDir=/data`, `Facebook__LoginMode=Api`, headless, and port `$PORT`.
 Pacing settings can be overridden the same way, e.g. `Facebook__Pacing__MaxSendsPerDay=20`.
+The default page (used when a request has no `pageId`) is `61560667386827`; change it with `Facebook__DefaultPageId`.
 
 ## 2. Log in (once)
 
@@ -79,6 +81,22 @@ curl -s $API/api/Messages/jobs/<jobId> -H "X-Api-Key: $KEY"
 
 Sends are queued and run one at a time, because pacing can make one take minutes, longer than hosting proxies
 keep a request open. Jobs are kept in memory for 24 hours and are lost on restart; the daily send count is not.
+
+Read the page's posts and their comments (the authors become allowed message recipients):
+
+```bash
+curl -s -X POST $API/api/Posts/scan -H "X-Api-Key: $KEY" -H 'Content-Type: application/json' \
+  -d '{"maxPosts":5,"includeComments":true}'
+curl -s $API/api/Posts/jobs/<jobId> -H "X-Api-Key: $KEY"    # posts with their comments when Done
+curl -s $API/api/Posts -H "X-Api-Key: $KEY"                 # saved posts, any time
+```
+
+If a job fails or a scan finds nothing, see what the browser showed:
+
+```bash
+curl -s $API/api/Diagnostics/screenshots -H "X-Api-Key: $KEY"                       # list, with URL and note
+curl -s $API/api/Diagnostics/screenshots/latest -H "X-Api-Key: $KEY" -o latest.png   # newest screenshot
+```
 
 ## Running the image locally
 

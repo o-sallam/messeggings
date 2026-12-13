@@ -107,7 +107,7 @@ public class SessionController : ControllerBase
     [HttpGet("challenge")]
     [ProducesResponseType(typeof(FileContentResult), StatusCodes.Status200OK, "image/png")]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<IActionResult> Challenge()
+    public async Task<IActionResult> ChallengeScreenshot()
     {
         if (!_login.IsActive)
         {

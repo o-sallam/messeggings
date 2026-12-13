@@ -13,10 +13,26 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.2.0";
+    public const string Version = "1.3.0";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.3.0",
+            date = "2026-12-13",
+            changes = new[]
+            {
+                "Added POST /api/Posts/scan: reads the page's latest posts (reels, videos, photos, posts), optionally with each post's comments; GET /api/Posts/jobs/{jobId}.",
+                "Added GET /api/Posts and GET /api/Posts/{postId}: the saved posts and their saved comments, without opening a browser.",
+                "Fixed: comment scan and reply on a reel or video found no comments; the reel's comments panel or video page is now used.",
+                "Fixed: a comment scan also picked up comments of the page's other posts shown below the post; only the post's own comments are kept.",
+                "postId accepts a reel/video ID or the post's URL, and the scan result gives the post's numeric storyId.",
+                "pageId is optional: Facebook:DefaultPageId (61560667386827) is used when it is empty.",
+                "Commenters shown by a /people/{name}/pfbid... link get their numeric ID looked up.",
+                "Added GET /api/Diagnostics/screenshots (+ /latest, /{name}): what the browser showed when a job failed or found nothing. Scan results include pageUrl and notes."
+            }
+        },
         new
         {
             version = "1.2.0",
@@ -96,6 +112,7 @@ public class InfoController : ControllerBase
             startedAtUtc = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime(),
             rules = new
             {
+                defaultPageId = _configuration["Facebook:DefaultPageId"],
                 messagesOnlyToCommenters = messaging.OnlyToCommenters,
                 maxSendsPerDay = pacing.MaxSendsPerDay,
                 gapBetweenSendsSeconds = new { min = pacing.GapMinSec, max = pacing.GapMaxSec }

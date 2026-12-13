@@ -30,6 +30,22 @@ public class FacebookAutomation
         new(@"((view|see) (all )?(\d+ )?(more )?repl(y|ies))|(عرض (كل |جميع )?(الردود|ردود|رد|ردًا|الرد))",
             RegexOptions.IgnoreCase);
 
+    // Controls that show a post's comments: the comment count ("12 comments", "١٢ تعليقًا") and, in the reel viewer,
+    // the "Comment" button that opens the comments panel.
+    private static readonly Regex CommentCountName =
+        new(@"^\s*[\d٠-٩][\d٠-٩.,]*\s*[KkMmألف]*\s*(comments?|تعليقات|تعليقًا|تعليق)\s*$", RegexOptions.IgnoreCase);
+
+    private static readonly Regex CommentButtonName =
+        new(@"^\s*(comment|comments|leave a comment|write a comment|تعليق|التعليقات|اكتب تعليقًا|أضف تعليقًا)\s*$",
+            RegexOptions.IgnoreCase);
+
+    // A reel or video ID in the URL the browser ended up on.
+    private static readonly Regex VideoIdInUrl =
+        new(@"facebook\.com/(?:reel/(\d+)|[^/?#]+/videos/(?:[^/?#]+/)?(\d+)|watch/?\?v=(\d+))", RegexOptions.IgnoreCase);
+
+    // A video page of an owner: facebook.com/{ownerId}/videos/...
+    private static readonly Regex VideoOwnerInUrl = new(@"facebook\.com/(\d+)/videos/", RegexOptions.IgnoreCase);
+
     private static readonly Regex UnavailableText =
         new(@"content isn't available|content is not available|المحتوى غير متاح", RegexOptions.IgnoreCase);
 
@@ -41,34 +57,42 @@ public class FacebookAutomation
 
     private const int MaxMoreCommentsClicks = 20;
     private const int MaxProfileLookupsPerScan = 15;
+    private const int MaxFeedScrolls = 30;
 
-    // Reads the comments rendered on a post page. A comment is the innermost [role=article] around a link whose
-    // URL carries comment_id (and reply_comment_id for replies). Each comment article gets a data-fbm-comment
-    // attribute, so it can be found again with a locator. The author is the first profile link in the article.
+    // Reads the comments rendered on a post page. Each link whose URL carries comment_id (and reply_comment_id for
+    // replies) belongs to a comment; the comment's container is the innermost [role=article] around it or, where
+    // Facebook renders comments without that role (e.g. a reel's comment panel), the largest ancestor that holds no
+    // other comment. The author is the profile link that carries the comment's own ID (Facebook adds ?comment_id= to
+    // the author link), else, in an article, its first profile link. Each container gets a data-fbm-comment
+    // attribute, so it can be found again with a locator.
     private const string ReadCommentsScript = @"() => {
       const RESERVED = new Set(['profile.php','permalink.php','story.php','photo','photo.php','photos','hashtag',
         'watch','reel','reels','groups','events','pages','people','messages','notifications','marketplace','gaming',
         'stories','share','sharer','sharer.php','login','help','policies','privacy','settings','search','friends',
         'bookmarks','saved','ads','business','l.php','ufi','media','video','videos','posts','home.php']);
-      const decodeId = v => {
+      // A comment ID in a link: numeric, or base64 of 'comment:{postId}_{commentId}' (which also names the post).
+      const decode = v => {
         if (!v) return null;
-        if (/^\d+$/.test(v)) return v;
+        if (/^\d+$/.test(v)) return { id: v, post: null };
         try {
           const d = atob(decodeURIComponent(v).replace(/-/g, '+').replace(/_/g, '/'));
-          const m = d.match(/^comment:.*?(\d+)$/);
-          if (m) return m[1];
+          const m = d.match(/^comment:(?:(\d+)_)?(\d+)$/) || d.match(/^comment:.*?()(\d+)$/);
+          if (m) return { id: m[2], post: m[1] || null };
         } catch (e) {}
         const parts = v.split('_');
         const last = parts[parts.length - 1];
-        return /^\d+$/.test(last) ? last : null;
+        if (!/^\d+$/.test(last)) return null;
+        const prev = parts.length > 1 ? parts[parts.length - 2] : null;
+        return { id: last, post: prev && /^\d+$/.test(prev) ? prev : null };
       };
       const parse = href => { try { return new URL(href, location.href); } catch (e) { return null; } };
       const commentIdOf = href => {
         const u = parse(href);
         if (!u) return null;
-        const reply = decodeId(u.searchParams.get('reply_comment_id'));
-        const top = decodeId(u.searchParams.get('comment_id'));
-        return reply ? { id: reply, parent: top } : (top ? { id: top, parent: null } : null);
+        const reply = decode(u.searchParams.get('reply_comment_id'));
+        const top = decode(u.searchParams.get('comment_id'));
+        if (reply) return { id: reply.id, parent: top ? top.id : null, post: reply.post || (top && top.post) || null };
+        return top ? { id: top.id, parent: null, post: top.post } : null;
       };
       const identityOf = href => {
         const u = parse(href);
@@ -76,50 +100,173 @@ public class FacebookAutomation
         const parts = u.pathname.split('/').filter(Boolean);
         if (parts[0] === 'profile.php') {
           const id = u.searchParams.get('id');
-          return id && /^\d+$/.test(id) ? { id, username: null } : null;
+          return id && /^\d+$/.test(id) ? { id, username: null, path: null } : null;
         }
-        if (parts[0] === 'people' && parts.length >= 3 && /^\d+$/.test(parts[2])) return { id: parts[2], username: null };
+        if (parts[0] === 'people' && parts.length >= 3) {
+          if (/^\d+$/.test(parts[2])) return { id: parts[2], username: null, path: null };
+          if (/^pfbid\w+$/.test(parts[2])) return { id: null, username: null, path: '/' + parts.slice(0, 3).join('/') + '/' };
+          return null;
+        }
         if (parts.length === 1 && !RESERVED.has(parts[0].toLowerCase()) && !parts[0].endsWith('.php')) {
-          return /^\d+$/.test(parts[0]) ? { id: parts[0], username: null } : { id: null, username: parts[0] };
+          return /^\d+$/.test(parts[0]) ? { id: parts[0], username: null, path: null }
+                                         : { id: null, username: parts[0], path: null };
         }
         return null;
       };
-      const same = (a, b) => (a.id && a.id === b.id) || (a.username && b.username &&
-        a.username.toLowerCase() === b.username.toLowerCase());
+      const same = (a, b) => (a.id && a.id === b.id) || (a.path && a.path === b.path) ||
+        (a.username && b.username && a.username.toLowerCase() === b.username.toLowerCase());
 
-      const seen = new Map();
-      for (const link of document.querySelectorAll('a[href*=""comment_id=""]')) {
-        const own = commentIdOf(link.getAttribute('href'));
+      const links = [...document.querySelectorAll('a[href*=""comment_id=""]')];
+      const idOfLink = new Map(links.map(a => [a, commentIdOf(a.getAttribute('href'))]));
+      const containerOf = link => {
         const article = link.closest('[role=""article""]');
-        if (!own || !article || seen.has(article)) continue;
-
-        let author = null, name = '';
-        for (const a of article.querySelectorAll('a[href]')) {
-          if (a.closest('[role=""article""]') !== article) continue;
-          const who = identityOf(a.getAttribute('href'));
-          if (!who) continue;
-          if (!author) author = who;
-          if (same(author, who) && !name) name = ((a.innerText || '').trim().split('\n')[0] || '').trim();
-          if (name) break;
+        if (article) return { el: article, article: true };
+        const own = idOfLink.get(link);
+        let el = link;
+        for (let depth = 0; depth < 20 && el.parentElement && el.parentElement !== document.body; depth++) {
+          const parent = el.parentElement;
+          const other = [...parent.querySelectorAll('a[href*=""comment_id=""]')]
+            .some(a => { const c = idOfLink.get(a) || commentIdOf(a.getAttribute('href')); return c && c.id !== own.id; });
+          if (other) break;
+          el = parent;
         }
-        if (!author) continue;
+        return { el, article: false };
+      };
 
-        const text = [...article.querySelectorAll('div[dir=""auto""][style*=""text-align""]')]
-          .filter(e => e.closest('[role=""article""]') === article)
-          .map(e => (e.innerText || '').trim()).filter(t => t).join('\n');
-
-        article.setAttribute('data-fbm-comment', own.id);
-        seen.set(article, { commentId: own.id, parentCommentId: own.parent, userId: author.id,
-          username: author.username, name: name || null, text: text || null });
+      const groups = new Map();
+      for (const link of links) {
+        if (!idOfLink.get(link)) continue;
+        const box = containerOf(link);
+        if (!groups.has(box.el)) groups.set(box.el, { article: box.article, links: [] });
+        groups.get(box.el).links.push(link);
       }
 
       const byId = new Map();
-      for (const c of seen.values()) if (!byId.has(c.commentId)) byId.set(c.commentId, c);
+      for (const [el, group] of groups) {
+        const ids = group.links.map(l => idOfLink.get(l));
+        const own = ids.find(c => c.parent) || ids[0];
+        const parent = (ids.find(c => c.id === own.id && c.parent) || {}).parent || null;
+        const post = (ids.find(c => c.post) || {}).post || null;
+        const inside = a => !group.article || a.closest('[role=""article""]') === el;
+
+        let author = null, first = null;
+        for (const a of el.querySelectorAll('a[href]')) {
+          if (!inside(a)) continue;
+          const who = identityOf(a.getAttribute('href'));
+          if (!who) continue;
+          const c = commentIdOf(a.getAttribute('href'));
+          if (c && c.id === own.id) { author = who; break; }
+          if (!first) first = who;
+        }
+        author = author || (group.article ? first : null);
+        if (!author) continue;
+
+        let name = '';
+        for (const a of el.querySelectorAll('a[href]')) {
+          if (!inside(a)) continue;
+          const who = identityOf(a.getAttribute('href'));
+          if (!who || !same(author, who)) continue;
+          name = ((a.innerText || '').trim().split('\n')[0] || '').trim();
+          if (name) break;
+        }
+
+        const text = [...el.querySelectorAll('div[dir=""auto""][style*=""text-align""]')]
+          .filter(inside)
+          .map(e => (e.innerText || '').trim()).filter(t => t).join('\n');
+
+        el.setAttribute('data-fbm-comment', own.id);
+        if (!byId.has(own.id)) {
+          byId.set(own.id, { commentId: own.id, parentCommentId: parent, postId: post, userId: author.id,
+            username: author.username, profilePath: author.path, name: name || null, text: text || null });
+        }
+      }
       return [...byId.values()];
+    }";
+
+    // Reads the posts in a page's feed. A post is an [aria-posinset] unit (Facebook's feed item). Its IDs come from
+    // its links: /reel/{id}, /videos/{id}, permalink.php?story_fbid=, /posts/, photo ?set=pcb.{postId}, and the
+    // comment links under it, whose base64 comment_id names the post's numeric ID. Each unit gets a data-fbm-unit
+    // number, so a post seen across scrolls is counted once.
+    private const string ReadPostsScript = @"() => {
+      const parse = href => { try { return new URL(href, location.href); } catch (e) { return null; } };
+      const postOfComment = v => {
+        try {
+          const d = atob(decodeURIComponent(v).replace(/-/g, '+').replace(/_/g, '/'));
+          const m = d.match(/^comment:(\d+)_\d+$/);
+          return m ? m[1] : null;
+        } catch (e) { return null; }
+      };
+      const clean = u => {
+        const out = new URL(u.origin + u.pathname);
+        for (const k of ['story_fbid', 'id', 'fbid', 'set', 'v']) {
+          if (u.searchParams.has(k)) out.searchParams.set(k, u.searchParams.get(k));
+        }
+        return out.toString();
+      };
+
+      let units = [...document.querySelectorAll('[aria-posinset]')];
+      if (!units.length) units = [...document.querySelectorAll('[data-pagelet^=""TimelineFeedUnit""]')];
+      units = units.filter(u => !units.some(o => o !== u && o.contains(u)));
+
+      let next = Number(document.body.getAttribute('data-fbm-units') || '0');
+      const out = [];
+      for (const unit of units) {
+        if (!unit.hasAttribute('data-fbm-unit')) unit.setAttribute('data-fbm-unit', String(++next));
+        let storyId = null, videoId = null, pfbid = null, photoId = null, type = null, url = null, age = null;
+        for (const a of unit.querySelectorAll('a[href]')) {
+          const x = parse(a.getAttribute('href'));
+          if (!x || !/(^|\.)facebook\.com$/.test(x.hostname)) continue;
+          const commentId = x.searchParams.get('comment_id');
+          if (commentId) {
+            storyId = storyId || postOfComment(commentId);
+            continue;
+          }
+          const path = x.pathname;
+          let m, isPost = false;
+          if ((m = path.match(/^\/reel\/(\d+)/))) {
+            videoId = videoId || m[1]; type = type || 'reel'; url = url || `https://www.facebook.com/reel/${m[1]}/`; isPost = true;
+          } else if ((m = path.match(/\/videos\/(?:[^/]+\/)?(\d+)\/?$/))) {
+            videoId = videoId || m[1]; type = type || 'video'; url = url || clean(x); isPost = true;
+          } else if (/^\/watch\/?$/.test(path) && /^\d+$/.test(x.searchParams.get('v') || '')) {
+            videoId = videoId || x.searchParams.get('v'); type = type || 'video'; url = url || clean(x); isPost = true;
+          } else if (path === '/permalink.php' || path === '/story.php') {
+            const s = x.searchParams.get('story_fbid') || '';
+            if (/^\d+$/.test(s)) storyId = storyId || s;
+            else if (/^pfbid\w+$/.test(s)) pfbid = pfbid || s;
+            if (s) { url = url || clean(x); isPost = true; }
+          } else if ((m = path.match(/\/posts\/(\w+)\/?$/))) {
+            if (/^\d+$/.test(m[1])) storyId = storyId || m[1];
+            else if (m[1].startsWith('pfbid')) pfbid = pfbid || m[1];
+            url = url || clean(x); isPost = true;
+          } else if (/^\/photo(\.php)?\/?$/.test(path)) {
+            const pcb = (x.searchParams.get('set') || '').match(/^pcb\.(\d+)$/);
+            if (pcb) storyId = storyId || pcb[1];
+            const f = x.searchParams.get('fbid') || '';
+            if (/^\d+$/.test(f)) photoId = photoId || f;
+            type = type || 'photo'; isPost = true;
+            if (!pcb && f) url = url || `https://www.facebook.com/photo/?fbid=${f}`;
+          }
+          if (isPost && !age) {
+            const t = (a.innerText || '').trim();
+            if (t && t.length <= 30 && !t.includes('\n')) age = t;
+          }
+        }
+
+        const message = unit.querySelector('[data-ad-rendering-role=""story_message""], [data-ad-preview=""message""], [data-ad-comet-preview=""message""]');
+        let text = message ? (message.innerText || '').trim() : '';
+        text = text.replace(/[….\s]*(See more|عرض المزيد)\s*$/i, '…').trim();
+
+        if (!(storyId || videoId || pfbid || photoId)) continue;
+        out.push({ unit: Number(unit.getAttribute('data-fbm-unit')), storyId, videoId, pfbid, photoId,
+          type: type || 'post', url, text: text || null, age });
+      }
+      document.body.setAttribute('data-fbm-units', String(next));
+      return out;
     }";
 
     private readonly SessionManager _sessionManager;
     private readonly CommenterRegistry _commenters;
+    private readonly PostStore _posts;
     private readonly ILogger<FacebookAutomation> _logger;
     private readonly PacingOptions _pacing;
     private readonly MessagingOptions _messaging;
@@ -128,16 +275,27 @@ public class FacebookAutomation
     public FacebookAutomation(
         SessionManager sessionManager,
         CommenterRegistry commenters,
+        PostStore posts,
         IConfiguration configuration,
         ILogger<FacebookAutomation> logger)
     {
         _sessionManager = sessionManager;
         _commenters = commenters;
+        _posts = posts;
+        var defaultPage = configuration["Facebook:DefaultPageId"]?.Trim();
+        DefaultPageId = string.IsNullOrEmpty(defaultPage) ? null : FacebookIds.PageId(defaultPage);
         _logger = logger;
         _pacing = configuration.GetSection("Facebook:Pacing").Get<PacingOptions>() ?? new PacingOptions();
         _messaging = configuration.GetSection("Facebook:Messaging").Get<MessagingOptions>() ?? new MessagingOptions();
         _pacer = new SendPacer(_pacing, sessionManager.StateDir, logger);
     }
+
+    /// <summary>The page used when a request names none (setting Facebook:DefaultPageId).</summary>
+    public string? DefaultPageId { get; }
+
+    /// <summary>The request's pageId, or DefaultPageId when it is empty; validated. Throws ArgumentException.</summary>
+    public string ResolvePageId(string? pageId) =>
+        FacebookIds.PageId(string.IsNullOrWhiteSpace(pageId) ? DefaultPageId : pageId);
 
     /// <summary>
     /// Throws <see cref="MessagingPolicyException"/> when a private message to recipientId is not allowed:
@@ -212,16 +370,22 @@ public class FacebookAutomation
 
         return await WithBrowserAsync(pageId, async (context, page) =>
         {
-            await OpenPostAsync(page, pageId, postId, commentId, timeoutSec);
+            var notes = new List<string>();
+            await OpenCommentsAsync(page, pageId, postId, commentId, timeoutSec, notes);
 
-            var comment = await WaitForCommentAsync(page, commentId, Math.Min(timeoutSec, 30));
+            var comment = await WaitForCommentAsync(page, commentId, Math.Min(timeoutSec, 60), notes);
             if (IsPage(comment.Author, pageId))
             {
                 throw new InvalidOperationException($"Comment {commentId} was written by the page itself; not replying to it.");
             }
 
+            var storyId = comment.PostId ?? postId;
+
             // The comment is on the page's post: record its author now, even if the reply below fails.
-            _commenters.Record(pageId, comment.Author, postId, commentId);
+            if (comment.Author.UserId is not null || comment.Author.Username is not null)
+            {
+                _commenters.Record(pageId, comment.Author, storyId, commentId);
+            }
 
             var article = page.Locator($"[data-fbm-comment='{commentId}']").First;
             await article.ScrollIntoViewIfNeededAsync();
@@ -247,11 +411,12 @@ public class FacebookAutomation
             await EnsureSubmittedAsync(box, message);
             _logger.LogInformation("✅ Replied to comment {CommentId}", commentId);
 
-            // A username-only author gets their numeric ID looked up after the reply, so the reply isn't delayed.
-            var author = await CompleteAuthorAsync(context, comment.Author);
-            if (author.UserId is not null && author != comment.Author && !IsPage(author, pageId))
+            // An author shown only by username (or a /people/ link) gets their numeric ID looked up after the reply,
+            // so the reply isn't delayed.
+            var author = await CompleteAuthorAsync(context, comment.Author, comment.ProfilePath, new LookupBudget(1));
+            if (author != comment.Author && !IsPage(author, pageId) && (author.UserId ?? author.Username) is not null)
             {
-                _commenters.Record(pageId, author, postId, commentId);
+                _commenters.Record(pageId, author, storyId, commentId);
             }
 
             return new CommentReplyResult(author, comment.Text);
@@ -261,7 +426,7 @@ public class FacebookAutomation
     /// <summary>
     /// Reads the comments of one of the page's posts and adds their authors to the commenters list. Nothing is
     /// typed or sent, so it does not count against the daily cap. Loads more comments (and, if asked, replies)
-    /// until maxComments are shown or there is nothing more to load.
+    /// until maxComments are shown or there is nothing more to load. The comments are also saved with the post.
     /// </summary>
     public async Task<CommentScanResult> ScanCommentsAsync(
         string pageId, string postId, int maxComments = 100, bool includeReplies = false, int timeoutSec = 60)
@@ -273,52 +438,240 @@ public class FacebookAutomation
 
         _logger.LogInformation("Scanning comments of post {PostId} as page {PageId}", postId, pageId);
 
+        return await WithBrowserAsync(pageId, (context, page) => ScanPostCommentsAsync(
+            context, page, pageId, postId, maxComments, includeReplies, timeoutSec, new LookupBudget(MaxProfileLookupsPerScan)));
+    }
+
+    /// <summary>
+    /// Reads the page's latest posts from its feed (as the page), saves them, and with includeComments also reads
+    /// each post's comments (recording their authors as commenters). Nothing is posted, so it does not count
+    /// against the daily cap.
+    /// </summary>
+    public async Task<PostScanResult> ScanPostsAsync(
+        string pageId, int maxPosts = 10, bool includeComments = false, int maxCommentsPerPost = 50,
+        bool includeReplies = false, int timeoutSec = 60)
+    {
+        timeoutSec = Math.Clamp(timeoutSec, 10, 120);
+        maxPosts = Math.Clamp(maxPosts, 1, 50);
+        maxCommentsPerPost = Math.Clamp(maxCommentsPerPost, 1, 500);
+        pageId = FacebookIds.PageId(pageId);
+
+        _logger.LogInformation("Reading up to {Max} posts of page {PageId}", maxPosts, pageId);
+
         return await WithBrowserAsync(pageId, async (context, page) =>
         {
-            await OpenPostAsync(page, pageId, postId, commentId: null, timeoutSec);
-            await WaitForAnyCommentAsync(page, 10);
+            var notes = new List<string>();
+            var posts = await ReadFeedAsync(page, pageId, maxPosts, timeoutSec, notes);
+            var feedUrl = page.Url;
+            _posts.SaveFeed(pageId, posts);
+            _logger.LogInformation("✅ Found {Count} posts of page {PageId}", posts.Count, pageId);
 
-            var comments = await ReadCommentsAsync(page);
-            for (var round = 0; round < MaxMoreCommentsClicks && comments.Count < maxComments; round++)
+            if (posts.Count == 0)
             {
-                if (!await ClickLoadMoreAsync(page, includeReplies))
-                {
-                    break;
-                }
-
-                comments = await ReadCommentsAsync(page);
+                await SaveScreenshotAsync(page, "posts-empty", string.Join(" | ", notes));
             }
 
-            var result = new List<ScannedComment>();
-            var lookups = 0;
-            foreach (var raw in comments.Take(maxComments))
+            var items = new List<PostScanItem>();
+            var budget = new LookupBudget(MaxProfileLookupsPerScan);
+            foreach (var post in posts)
             {
-                var author = raw.Author;
-                if (author.UserId is null)
+                if (!includeComments)
                 {
-                    // Profile lookups open pages, so a scan does only a few; the rest keep their username.
-                    var allowLookup = lookups < MaxProfileLookupsPerScan;
-                    var known = _commenters.FindUserIdByUsername(author.Username!);
-                    if (known is null && allowLookup)
-                    {
-                        lookups++;
-                    }
-
-                    author = await CompleteAuthorAsync(context, author, allowLookup);
+                    items.Add(new PostScanItem(post, null, null));
+                    continue;
                 }
 
-                var byPage = IsPage(author, pageId);
-                if (!byPage)
+                try
                 {
-                    _commenters.Record(pageId, author, postId, raw.CommentId);
+                    await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+                    var scan = await ScanPostCommentsAsync(
+                        context, page, pageId, post.PostId, maxCommentsPerPost, includeReplies, timeoutSec, budget);
+                    var updated = scan.StoryId is not null && post.StoryId is null
+                        ? post with { StoryId = scan.StoryId, PostId = scan.StoryId }
+                        : post;
+                    items.Add(new PostScanItem(updated, scan.Comments,
+                        scan.Comments.Count == 0 && scan.Notes is { Count: > 0 } ? string.Join(" | ", scan.Notes) : null));
                 }
-
-                result.Add(new ScannedComment(raw.CommentId, raw.ParentCommentId, author, raw.Text, byPage));
+                catch (Exception ex) when (ex is InvalidOperationException or PlaywrightException or TimeoutException)
+                {
+                    _logger.LogWarning("Could not read the comments of post {PostId}: {Error}", post.PostId, ex.Message);
+                    await SaveScreenshotAsync(page, "error", ex.Message);
+                    items.Add(new PostScanItem(post, null, ex.Message));
+                }
             }
 
-            _logger.LogInformation("✅ Scanned {Count} comments on post {PostId}", result.Count, postId);
-            return new CommentScanResult(result);
+            return new PostScanResult(items, feedUrl, notes);
         });
+    }
+
+    /// <summary>The comment scan itself, in an open browser already acting as the page.</summary>
+    private async Task<CommentScanResult> ScanPostCommentsAsync(
+        IBrowserContext context, IPage page, string pageId, string postId, int maxComments, bool includeReplies,
+        int timeoutSec, LookupBudget budget)
+    {
+        var notes = new List<string>();
+        await OpenCommentsAsync(page, pageId, postId, commentId: null, timeoutSec, notes);
+
+        // A post page also shows more of the page's posts below it, with their comments. Comment links name their
+        // post, so only the comments of this post are kept: the post is known from the feed, or is the post ID
+        // asked for, or else the post of the first comment on the page (the post itself is at the top).
+        var storyId = _posts.Find(pageId, postId)?.StoryId;
+        async Task<List<RawComment>> ReadOwnCommentsAsync()
+        {
+            var all = await ReadCommentsAsync(page);
+            storyId ??= all.Any(c => c.PostId == postId)
+                ? postId
+                : all.Select(c => c.PostId).FirstOrDefault(id => id is not null);
+            return all.Where(c => c.PostId is null || c.PostId == storyId).ToList();
+        }
+
+        var comments = await ReadOwnCommentsAsync();
+        for (var round = 0; round < MaxMoreCommentsClicks && comments.Count < maxComments; round++)
+        {
+            if (!await ClickLoadMoreAsync(page, includeReplies))
+            {
+                break;
+            }
+
+            comments = await ReadOwnCommentsAsync();
+        }
+
+        var result = new List<ScannedComment>();
+        foreach (var raw in comments.Take(maxComments))
+        {
+            // Profile lookups open pages, so a scan does only a few; the rest keep their username.
+            var author = await CompleteAuthorAsync(context, raw.Author, raw.ProfilePath, budget);
+            var byPage = IsPage(author, pageId);
+            if (!byPage && (author.UserId ?? author.Username) is not null)
+            {
+                _commenters.Record(pageId, author, storyId ?? postId, raw.CommentId);
+            }
+
+            result.Add(new ScannedComment(raw.CommentId, raw.ParentCommentId, author, raw.Text, byPage));
+        }
+
+        _posts.SaveComments(pageId, postId, storyId, VideoIdOf(page.Url), result);
+        _logger.LogInformation("✅ Scanned {Count} comments on post {PostId}", result.Count, postId);
+
+        if (result.Count == 0)
+        {
+            await SaveScreenshotAsync(page, "comments-empty", string.Join(" | ", notes));
+        }
+
+        return new CommentScanResult(result, storyId, page.Url, notes);
+    }
+
+    /// <summary>
+    /// Opens the page's profile and scrolls its feed until maxPosts posts are read or no new ones load.
+    /// </summary>
+    private async Task<List<PagePost>> ReadFeedAsync(IPage page, string pageId, int maxPosts, int timeoutSec, List<string> notes)
+    {
+        var url = $"{FacebookHome}/profile.php?id={pageId}";
+        _logger.LogInformation("Opening the page's feed: {Url}", url);
+        await page.GotoAsync(url, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = timeoutSec * 1000 });
+        await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+
+        try
+        {
+            await page.Locator("[aria-posinset], [data-pagelet^='TimelineFeedUnit']").First.WaitForAsync(new()
+            {
+                State = WaitForSelectorState.Attached,
+                Timeout = 20000
+            });
+        }
+        catch (TimeoutException)
+        {
+            notes.Add($"No feed posts appeared at {page.Url}");
+            return new List<PagePost>();
+        }
+
+        // Keyed by the feed unit, so a post whose numeric ID shows up only later (when its comments load) is merged.
+        var byUnit = new Dictionary<int, PagePost>();
+        var idle = 0;
+        await page.Mouse.MoveAsync(Human.Between(500, 760), Human.Between(350, 550));
+        for (var round = 0; round < MaxFeedScrolls && idle < 4; round++)
+        {
+            var before = byUnit.Count;
+            foreach (var (unit, post) in await ReadPostsAsync(page, pageId))
+            {
+                byUnit[unit] = post;
+            }
+
+            if (Distinct(byUnit.OrderBy(kv => kv.Key).Select(kv => kv.Value)).Count >= maxPosts)
+            {
+                break;
+            }
+
+            idle = byUnit.Count == before ? idle + 1 : 0;
+            await page.Mouse.WheelAsync(0, Human.Between(1400, 2200));
+            await Human.PauseAsync(1500, 3000);
+        }
+
+        var posts = Distinct(byUnit.OrderBy(kv => kv.Key).Select(kv => kv.Value)).Take(maxPosts).ToList();
+        notes.Add($"Read {posts.Count} posts at {page.Url}");
+        return posts;
+
+        // The same post can show twice (e.g. pinned and in the timeline): keep the first.
+        static List<PagePost> Distinct(IEnumerable<PagePost> posts)
+        {
+            var seen = new HashSet<string>();
+            var list = new List<PagePost>();
+            foreach (var post in posts)
+            {
+                var ids = post.Ids().ToList();
+                if (ids.Any(seen.Contains))
+                {
+                    continue;
+                }
+
+                ids.ForEach(id => seen.Add(id));
+                list.Add(post);
+            }
+
+            return list;
+        }
+    }
+
+    private static async Task<List<(int Unit, PagePost Post)>> ReadPostsAsync(IPage page, string pageId)
+    {
+        var json = await page.EvaluateAsync<JsonElement>(ReadPostsScript);
+        var posts = new List<(int, PagePost)>();
+        foreach (var item in json.EnumerateArray())
+        {
+            string? Str(string name) =>
+                item.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+            var storyId = Str("storyId");
+            var videoId = Str("videoId");
+            var pfbid = Str("pfbid");
+            var photoId = Str("photoId");
+            var postId = storyId ?? videoId ?? pfbid ?? photoId;
+            if (postId is null)
+            {
+                continue;
+            }
+
+            var url = Str("url") ?? (storyId ?? pfbid) switch
+            {
+                { } id => $"{FacebookHome}/permalink.php?story_fbid={id}&id={pageId}",
+                null => null
+            };
+
+            posts.Add((item.GetProperty("unit").GetInt32(), new PagePost
+            {
+                PostId = postId,
+                StoryId = storyId,
+                VideoId = videoId,
+                Pfbid = pfbid,
+                PhotoId = photoId,
+                Type = Str("type") ?? "post",
+                Url = url,
+                Text = Str("text"),
+                Age = Str("age")
+            }));
+        }
+
+        return posts;
     }
 
     /// <summary>
@@ -363,7 +716,7 @@ public class FacebookAutomation
             }
             catch
             {
-                await SaveErrorScreenshotAsync(page);
+                await SaveScreenshotAsync(page, "error");
                 throw;
             }
             finally
@@ -474,18 +827,23 @@ public class FacebookAutomation
     /// <summary>
     /// Opens the post through the page's own permalink (story_fbid + the page's id), so a post of another page or
     /// person is not shown as one of this page's posts. With commentId, Facebook brings that comment into view.
+    /// A post already read from the page's feed is opened by its numeric ID, or by its URL when it has none.
     /// </summary>
     private async Task OpenPostAsync(IPage page, string pageId, string postId, string? commentId, int timeoutSec)
     {
-        var url = $"{FacebookHome}/permalink.php?story_fbid={postId}&id={pageId}";
+        var known = _posts.Find(pageId, postId);
+        var url = known is { StoryId: null, PhotoId: not null, Url: not null } && known.PhotoId == postId
+            ? known.Url
+            : $"{FacebookHome}/permalink.php?story_fbid={known?.StoryId ?? postId}&id={pageId}";
         if (commentId is not null)
         {
-            url += $"&comment_id={commentId}";
+            url += (url.Contains('?') ? "&" : "?") + $"comment_id={commentId}";
         }
 
         _logger.LogInformation("Opening post: {Url}", url);
         await page.GotoAsync(url, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = timeoutSec * 1000 });
         await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+        EnsureOwnedByPage(page.Url, pageId, postId);
 
         if (await page.GetByText(UnavailableText).First.IsVisibleAsync())
         {
@@ -494,9 +852,142 @@ public class FacebookAutomation
         }
     }
 
-    private async Task<RawComment> WaitForCommentAsync(IPage page, string commentId, int timeoutSec)
+    private static string? VideoIdOf(string url)
+    {
+        var match = VideoIdInUrl.Match(url);
+        return match.Success
+            ? new[] { match.Groups[1], match.Groups[2], match.Groups[3] }.First(g => g.Success).Value
+            : null;
+    }
+
+    /// <summary>A video page names its owner in the URL: refuse a video of someone else.</summary>
+    private static void EnsureOwnedByPage(string url, string pageId, string postId)
+    {
+        var owner = VideoOwnerInUrl.Match(url);
+        if (owner.Success && owner.Groups[1].Value != pageId)
+        {
+            throw new InvalidOperationException($"Post {postId} belongs to {owner.Groups[1].Value}, not to page {pageId}.");
+        }
+    }
+
+    /// <summary>
+    /// Opens the post and makes its comments visible. A photo or text post shows them under the post. A reel opens
+    /// in the reel viewer, where they stay hidden until the "Comment" button opens the comments panel; if that does
+    /// not work, the same video is opened as a video page (/{pageId}/videos/{id}), which lists comments beside it.
+    /// Returns false when no comment showed up (the post may have none). notes records what was tried.
+    /// </summary>
+    private async Task<bool> OpenCommentsAsync(
+        IPage page, string pageId, string postId, string? commentId, int timeoutSec, List<string> notes)
+    {
+        await OpenPostAsync(page, pageId, postId, commentId, timeoutSec);
+        notes.Add($"Opened {page.Url}");
+        if (await WaitForAnyCommentAsync(page, 8) || await TryShowCommentsAsync(page, notes))
+        {
+            return true;
+        }
+
+        var videoId = VideoIdOf(page.Url) ?? _posts.Find(pageId, postId)?.VideoId;
+        if (videoId is not null && !page.Url.Contains($"/{pageId}/videos/", StringComparison.Ordinal))
+        {
+            var url = $"{FacebookHome}/{pageId}/videos/{videoId}/";
+            if (commentId is not null)
+            {
+                url += $"?comment_id={commentId}";
+            }
+
+            _logger.LogInformation("No comments shown; trying the video page {Url}", url);
+            await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+            await page.GotoAsync(url, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = timeoutSec * 1000 });
+            await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+            EnsureOwnedByPage(page.Url, pageId, postId);
+            notes.Add($"Opened {page.Url}");
+            if (await WaitForAnyCommentAsync(page, 8) || await TryShowCommentsAsync(page, notes))
+            {
+                return true;
+            }
+        }
+
+        notes.Add("No comments visible");
+        return false;
+    }
+
+    /// <summary>
+    /// Clicks what shows the comments: the comment count, the "Comment" button (opens a reel's comments panel), or
+    /// "View more comments". Then scrolls, since comments under a video load when they come into view.
+    /// </summary>
+    private async Task<bool> TryShowCommentsAsync(IPage page, List<string> notes)
+    {
+        var candidates = new[]
+        {
+            page.GetByRole(AriaRole.Button, new() { NameRegex = CommentCountName })
+                .Or(page.GetByRole(AriaRole.Link, new() { NameRegex = CommentCountName })),
+            page.GetByRole(AriaRole.Button, new() { NameRegex = CommentButtonName }),
+            page.GetByRole(AriaRole.Button, new() { NameRegex = MoreCommentsName })
+                .Or(page.GetByRole(AriaRole.Link, new() { NameRegex = MoreCommentsName }))
+        };
+
+        foreach (var candidate in candidates)
+        {
+            var control = await FirstVisibleAsync(candidate);
+            if (control is null)
+            {
+                continue;
+            }
+
+            var name = (await control.GetAttributeAsync("aria-label") ?? await control.InnerTextAsync()).Trim();
+            await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+            try
+            {
+                await control.ClickAsync(new() { Timeout = 5000 });
+                notes.Add($"Clicked '{name}'");
+            }
+            catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+            {
+                notes.Add($"Could not click '{name}'");
+                continue;
+            }
+
+            if (await WaitForAnyCommentAsync(page, 6))
+            {
+                return true;
+            }
+        }
+
+        for (var i = 0; i < 3; i++)
+        {
+            await page.Mouse.WheelAsync(0, 900);
+            await Human.PauseAsync(800, 1500);
+        }
+
+        if (await WaitForAnyCommentAsync(page, 3))
+        {
+            notes.Add("Comments appeared after scrolling");
+            return true;
+        }
+
+        return false;
+    }
+
+    private static async Task<ILocator?> FirstVisibleAsync(ILocator locator)
+    {
+        var count = Math.Min(await locator.CountAsync(), 10);
+        for (var i = 0; i < count; i++)
+        {
+            var item = locator.Nth(i);
+            if (await item.IsVisibleAsync())
+            {
+                return item;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Waits for the comment to be shown, loading more comments and replies while it is not.</summary>
+    private async Task<RawComment> WaitForCommentAsync(IPage page, string commentId, int timeoutSec, List<string> notes)
     {
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(timeoutSec);
+        var loads = 0;
         while (true)
         {
             var found = (await ReadCommentsAsync(page)).FirstOrDefault(c => c.CommentId == commentId);
@@ -508,26 +999,34 @@ public class FacebookAutomation
             if (DateTime.UtcNow >= deadline)
             {
                 throw new InvalidOperationException(
-                    $"Comment {commentId} was not found on the post (deleted, hidden, or the ID is wrong).");
+                    $"Comment {commentId} was not found on the post (deleted, hidden, or the ID is wrong). " +
+                    $"Tried: {string.Join(" | ", notes)}. See GET /api/Diagnostics/screenshots.");
+            }
+
+            if (loads < MaxMoreCommentsClicks && await ClickLoadMoreAsync(page, includeReplies: true))
+            {
+                loads++;
+                continue;
             }
 
             await page.WaitForTimeoutAsync(1500);
         }
     }
 
-    private static async Task WaitForAnyCommentAsync(IPage page, int timeoutSec)
+    private static async Task<bool> WaitForAnyCommentAsync(IPage page, int timeoutSec)
     {
         try
         {
-            await page.Locator("[role='article'] a[href*='comment_id=']").First.WaitForAsync(new()
+            await page.Locator("a[href*='comment_id=']").First.WaitForAsync(new()
             {
                 State = WaitForSelectorState.Attached,
                 Timeout = timeoutSec * 1000
             });
+            return true;
         }
         catch (TimeoutException)
         {
-            // A post without comments, or comments hidden behind a "View more" link: the scan handles both.
+            return false;
         }
     }
 
@@ -542,12 +1041,13 @@ public class FacebookAutomation
 
             var id = Str("commentId");
             var author = new CommentAuthor(Str("userId"), Str("username"), Str("name"));
-            if (id is null || (author.UserId is null && author.Username is null))
+            var profilePath = FacebookIds.ProfilePath(Str("profilePath"));
+            if (id is null || (author.UserId is null && author.Username is null && profilePath is null))
             {
                 continue;
             }
 
-            comments.Add(new RawComment(id, Str("parentCommentId"), author, Str("text")));
+            comments.Add(new RawComment(id, Str("parentCommentId"), Str("postId"), author, profilePath, Str("text")));
         }
 
         return comments;
@@ -670,57 +1170,62 @@ public class FacebookAutomation
     }
 
     /// <summary>
-    /// A comment shows the author's numeric ID only for people without a username. Private messages need the numeric
-    /// ID, so for a username it is looked up once (from the list, or from the profile page in a second tab).
+    /// A comment shows the author's numeric ID only for people without a username; some authors are shown only by a
+    /// "/people/{name}/pfbid..." link. Private messages need the numeric ID, so it is looked up once (from the
+    /// commenters list, or from the profile page in a second tab) while the budget allows.
     /// </summary>
     private async Task<CommentAuthor> CompleteAuthorAsync(
-        IBrowserContext context, CommentAuthor author, bool allowLookup = true)
+        IBrowserContext context, CommentAuthor author, string? profilePath, LookupBudget budget)
     {
-        if (author.UserId is not null || author.Username is null)
+        if (author.UserId is not null)
         {
             return author;
         }
 
-        var userId = _commenters.FindUserIdByUsername(author.Username);
-        if (userId is null && allowLookup)
+        var userId = author.Username is null ? null : _commenters.FindUserIdByUsername(author.Username);
+        if (userId is null && budget.TryTake())
         {
-            userId = await LookUpUserIdAsync(context, author.Username);
+            var path = author.Username is not null ? "/" + Uri.EscapeDataString(author.Username) : profilePath;
+            if (path is not null)
+            {
+                userId = await LookUpUserIdAsync(context, path);
+            }
         }
 
         return userId is null ? author : author with { UserId = userId };
     }
 
     /// <summary>
-    /// Reads the numeric ID from the profile page: the app link "fb://profile/{id}", else the first "userID" in the
-    /// page data. The logged-in account's own ID is skipped. Returns null when neither is found.
+    /// Reads the numeric ID from a profile page (path such as "/username" or "/people/name/pfbid.../"): the app link
+    /// "fb://profile/{id}", else the first "userID" in the page data. The logged-in account's own ID and the page it
+    /// acts as are skipped. Returns null when neither is found.
     /// </summary>
-    private async Task<string?> LookUpUserIdAsync(IBrowserContext context, string username)
+    private async Task<string?> LookUpUserIdAsync(IBrowserContext context, string path)
     {
-        var self = await GetCookieValueAsync(context, "c_user");
+        var self = new[] { await GetCookieValueAsync(context, "c_user"), await GetCookieValueAsync(context, "i_user") };
         var tab = await context.NewPageAsync();
         try
         {
             await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
-            await tab.GotoAsync($"{FacebookHome}/{Uri.EscapeDataString(username)}",
-                new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 30000 });
+            await tab.GotoAsync($"{FacebookHome}{path}", new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 30000 });
             var html = await tab.ContentAsync();
 
             foreach (var pattern in new[] { @"fb://profile/(\d+)", @"""userID"":""(\d+)""" })
             {
                 var match = Regex.Match(html, pattern);
-                if (match.Success && match.Groups[1].Value != self)
+                if (match.Success && !self.Contains(match.Groups[1].Value))
                 {
-                    _logger.LogInformation("Username {Username} is user {UserId}", username, match.Groups[1].Value);
+                    _logger.LogInformation("Profile {Path} is user {UserId}", path, match.Groups[1].Value);
                     return match.Groups[1].Value;
                 }
             }
 
-            _logger.LogWarning("Could not find the numeric ID of {Username}; keeping the username only", username);
+            _logger.LogWarning("Could not find the numeric ID of {Path}; keeping what the comment showed", path);
             return null;
         }
         catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
         {
-            _logger.LogWarning(ex, "Profile lookup for {Username} failed; keeping the username only", username);
+            _logger.LogWarning(ex, "Profile lookup for {Path} failed; keeping what the comment showed", path);
             return null;
         }
         finally
@@ -737,23 +1242,37 @@ public class FacebookAutomation
         return cookies.FirstOrDefault(c => c.Name == name)?.Value;
     }
 
-    private async Task SaveErrorScreenshotAsync(IPage page)
+    private async Task SaveScreenshotAsync(IPage page, string kind, string? note = null)
     {
         try
         {
-            Directory.CreateDirectory(_sessionManager.StateDir);
-            var path = Path.Combine(_sessionManager.StateDir, $"error-{DateTime.Now:yyyyMMdd-HHmmss}.png");
-            await page.ScreenshotAsync(new() { Path = path });
-            _logger.LogInformation("Screenshot saved to {Path}", path);
+            var name = await Screenshots.SaveAsync(page, _sessionManager.StateDir, kind, note);
+            _logger.LogInformation("Screenshot {Name} saved ({Url})", name, page.Url);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Could not save error screenshot");
+            _logger.LogWarning(ex, "Could not save a screenshot");
         }
     }
 
     private static async Task<IPage> GetPageAsync(IBrowserContext context) =>
         context.Pages.FirstOrDefault() ?? await context.NewPageAsync();
 
-    private sealed record RawComment(string CommentId, string? ParentCommentId, CommentAuthor Author, string? Text);
+    private sealed record RawComment(
+        string CommentId, string? ParentCommentId, string? PostId, CommentAuthor Author, string? ProfilePath, string? Text);
+
+    /// <summary>How many profile pages a job may still open to look up numeric IDs.</summary>
+    private sealed class LookupBudget(int remaining)
+    {
+        public bool TryTake()
+        {
+            if (remaining <= 0)
+            {
+                return false;
+            }
+
+            remaining--;
+            return true;
+        }
+    }
 }

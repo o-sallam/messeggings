@@ -26,7 +26,16 @@ public sealed record ScannedComment(
 
 public sealed record CommentReplyResult(CommentAuthor Commenter, string? CommentText);
 
-public sealed record CommentScanResult(IReadOnlyList<ScannedComment> Comments);
+/// <summary>
+/// What a comment scan read. StoryId is the post's numeric ID when the comments revealed it (a reel or video is
+/// opened by its video ID, but its comments carry the post's own ID). PageUrl and Notes say where the browser ended
+/// up and what it tried, to diagnose a scan that found nothing.
+/// </summary>
+public sealed record CommentScanResult(
+    IReadOnlyList<ScannedComment> Comments,
+    string? StoryId = null,
+    string? PageUrl = null,
+    IReadOnlyList<string>? Notes = null);
 
 /// <summary>Thrown when a private message is refused by <see cref="MessagingOptions.OnlyToCommenters"/>.</summary>
 public class MessagingPolicyException : InvalidOperationException
@@ -45,19 +54,27 @@ public static class FacebookIds
         var value = pageId?.Trim() ?? string.Empty;
         if (!Digits.IsMatch(value))
         {
-            throw new ArgumentException("pageId must be the page's numeric ID");
+            throw new ArgumentException(value.Length == 0
+                ? "pageId is required (and no Facebook:DefaultPageId is set)"
+                : "pageId must be the page's numeric ID");
         }
 
         return value;
     }
 
     /// <summary>
-    /// Accepts a post ID (numeric or "pfbid..."), or the Graph API form "{pageId}_{postId}", whose page part must
-    /// match pageId: the post has to belong to the page.
+    /// Accepts a post ID (numeric, "pfbid...", or a reel/video ID), the Graph API form "{pageId}_{postId}", or the
+    /// post's Facebook URL (permalink.php, /posts/, /reel/, /videos/, watch?v=, a photo of a multi-photo post).
+    /// A page part, where there is one, must match pageId: the post has to belong to the page.
     /// </summary>
     public static string PostId(string pageId, string? postId)
     {
         var value = postId?.Trim() ?? string.Empty;
+        if (value.Contains('/') || value.Contains('?'))
+        {
+            value = PostIdFromUrl(pageId, value);
+        }
+
         var underscore = value.IndexOf('_');
         if (underscore >= 0)
         {
@@ -71,10 +88,79 @@ public static class FacebookIds
 
         if (!Token.IsMatch(value))
         {
-            throw new ArgumentException("postId must be a numeric post ID, a pfbid ID, or \"{pageId}_{postId}\"");
+            throw new ArgumentException(
+                "postId must be a numeric post ID, a reel/video ID, a pfbid ID, \"{pageId}_{postId}\", or the post's URL");
         }
 
         return value;
+    }
+
+    private static readonly Regex ReelPath = new(@"^/reel/(\d+)/?$");
+    private static readonly Regex VideoPath = new(@"^/([^/]+)/videos/(?:[^/]+/)?(\d+)/?$");
+    private static readonly Regex PostsPath = new(@"^/([^/]+)/posts/(\w+)/?$");
+    private static readonly Regex PhotoSet = new(@"^pcb\.(\d+)$");
+
+    private static string PostIdFromUrl(string pageId, string value)
+    {
+        var text = value.StartsWith("http", StringComparison.OrdinalIgnoreCase) ? value
+            : value.StartsWith('/') ? "https://www.facebook.com" + value
+            : "https://" + value;
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) ||
+            !(uri.Host.Equals("facebook.com", StringComparison.OrdinalIgnoreCase) ||
+              uri.Host.EndsWith(".facebook.com", StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ArgumentException("postId: only facebook.com post URLs are accepted");
+        }
+
+        var query = System.Web.HttpUtility.ParseQueryString(uri.Query);
+        var path = uri.AbsolutePath;
+
+        void CheckOwner(string? owner)
+        {
+            if (owner is not null && Digits.IsMatch(owner) && owner != pageId)
+            {
+                throw new ArgumentException($"postId: this URL is a post of {owner}, not of page {pageId}");
+            }
+        }
+
+        string? found = null;
+        Match m;
+        if (path is "/permalink.php" or "/story.php")
+        {
+            CheckOwner(query["id"]);
+            found = query["story_fbid"];
+        }
+        else if ((m = ReelPath.Match(path)).Success)
+        {
+            found = m.Groups[1].Value;
+        }
+        else if ((m = VideoPath.Match(path)).Success)
+        {
+            CheckOwner(m.Groups[1].Value);
+            found = m.Groups[2].Value;
+        }
+        else if ((m = PostsPath.Match(path)).Success)
+        {
+            CheckOwner(m.Groups[1].Value);
+            found = m.Groups[2].Value;
+        }
+        else if (path.TrimEnd('/') is "/watch")
+        {
+            found = query["v"];
+        }
+        else if (path.TrimEnd('/') is "/photo" or "/photo.php" && PhotoSet.Match(query["set"] ?? string.Empty) is { Success: true } set)
+        {
+            found = set.Groups[1].Value; // a photo of a multi-photo post: the set is the post
+        }
+
+        if (string.IsNullOrEmpty(found) || !Token.IsMatch(found))
+        {
+            throw new ArgumentException(
+                "postId: no post ID found in this URL. Open the post on Facebook and copy the URL from the address bar " +
+                "(share links such as /share/p/... are not supported), or take postId from GET /api/Posts.");
+        }
+
+        return found;
     }
 
     /// <summary>
@@ -103,6 +189,12 @@ public static class FacebookIds
 
         return value;
     }
+
+    private static readonly Regex PeoplePath = new(@"^/people/[A-Za-z0-9%._~-]+/(pfbid[A-Za-z0-9]+|\d+)/?$");
+
+    /// <summary>A "/people/{name}/{pfbid or id}" profile path, as comment links show some authors. Null if it isn't one.</summary>
+    public static string? ProfilePath(string? path) =>
+        path is not null && PeoplePath.IsMatch(path) ? path : null;
 
     private static string? TryDecodeBase64(string value)
     {

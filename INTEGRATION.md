@@ -6,7 +6,8 @@ Messenger.
 
 > **Important:** this API does not receive incoming messages or comment notifications. Your smart-reply system
 > must learn about a new comment or message from its own source, decide the reply, then call this API to send it.
-> The API can read the comments of a given post (`POST /api/Comments/scan`), but it does not watch for new ones.
+> The API can read the page's posts (`POST /api/Posts/scan`) and a post's comments (`POST /api/Comments/scan`),
+> but it does not watch for new ones: scan on a schedule to find new comments.
 
 > **Rule: private messages go only to commenters.** A private message is accepted only for someone who
 > commented on a post of the page it is sent from. The API knows a commenter once it has read their comment:
@@ -23,6 +24,7 @@ Messenger.
 | Auth | Header `X-Api-Key: <Api__Key>` on every `/api` call except health |
 | Format | JSON, camelCase property names, enums as strings |
 | Swagger | `<base>/swagger` (use **Authorize** to enter the key) |
+| Default page | `61560667386827` (setting `Facebook:DefaultPageId`, shown in `GET /api/info` → `rules.defaultPageId`). Every `pageId` may be left out; this page is used. |
 
 Every call without a valid key returns:
 
@@ -79,7 +81,7 @@ So **one send takes about 1.5–4 minutes**, and jobs queue up: with 5 jobs queu
 
 | Field | Required | Notes |
 |-------|----------|-------|
-| `pageId` | Yes | The Facebook Page ID. The logged-in account must be an admin or editor of this page. |
+| `pageId` | No (default page) | The Facebook Page ID. The logged-in account must be an admin or editor of this page. Empty: the default page. |
 | `recipientId` | Yes | The person's Facebook ID (the number in `facebook.com/messages/t/<id>`). They must be in the page's commenters list (section 4): use the `userId` the comment job returned. |
 | `message` | Yes | Plain text. `\n` makes a new line in the same message. Emoji and Arabic work. |
 | `timeoutSeconds` | No (60) | Max time to load a page. Clamped to 10–120. It does **not** limit the whole send. |
@@ -153,12 +155,18 @@ Comment job statuses: `Queued` → `Running` → `Done` or `Failed` (`errorMessa
 
 | Field | Accepted forms |
 |-------|----------------|
-| `pageId` | The page's numeric ID. |
-| `postId` | Numeric post ID, a `pfbid...` ID, or the Graph API form `{pageId}_{postId}` (its page part must equal `pageId`). |
+| `pageId` | The page's numeric ID. Optional: the default page when empty. |
+| `postId` | `postId` from `GET /api/Posts` (best), a numeric post ID, a reel or video ID, a `pfbid...` ID, the Graph API form `{pageId}_{postId}`, or the post's URL as copied from the browser (`/reel/...`, `/videos/...`, `permalink.php?...`, `/posts/...`, `watch?v=`). A URL or ID of another page is refused with `400`. Short share links (`/share/p/...`) are not accepted. |
 | `commentId` | Numeric comment ID, the Graph API form `{postId}_{commentId}`, or the base64 form from some Facebook links (`Y29tbWVudDo...`). |
 
 The post is always opened as a post **of `pageId`** (`permalink.php?story_fbid={postId}&id={pageId}`), so comments
-on another page's or person's post are never counted as comments on your page.
+on another page's or person's post are never counted as comments on your page. A post page also shows more of the
+page's posts below it; only the comments of the requested post are kept (each comment link names its post).
+
+**Reels and videos:** Facebook opens a reel in its reel viewer, where comments are hidden until the comment button
+is pressed. The API presses it; if comments still don't show, it opens the same video as a video page
+(`/{pageId}/videos/{id}`), which lists them. A reel has two IDs: the reel/video ID (in its URL) and the post's own
+numeric ID, which comment IDs refer to. Either works as `postId`; a scan returns the post's own ID as `storyId`.
 
 ### Reply to a comment
 
@@ -212,7 +220,9 @@ The commenter is now in the commenters list: send `commenter.userId` as `recipie
 | `maxComments` | 100 | 1–500. The scan clicks "View more comments" until it has this many or there are no more. |
 | `includeReplies` | false | Also opens collapsed reply threads, so people who only replied to a comment are found too. |
 
-When `Done`, `comments` lists what was read, and every author (except the page) is added to the commenters list:
+When `Done`, `comments` lists what was read, and every author (except the page) is added to the commenters list.
+The comments are also saved with the post (`GET /api/Posts/{postId}`). `storyId` is the post's own numeric ID,
+`pageUrl` where the comments were read, and `notes` what the browser tried (useful when `comments` is empty):
 
 ```json
 "comments": [
@@ -225,12 +235,19 @@ When `Done`, `comments` lists what was read, and every author (except the page) 
 ]
 ```
 
-Use it to find comments your system has not answered yet, then queue a reply for each.
+```json
+"storyId": "122244405068355579",
+"pageUrl": "https://www.facebook.com/61560667386827/videos/1648910123599480/",
+"notes": ["Opened https://www.facebook.com/reel/1648910123599480", "Clicked 'Comment'"]
+```
+
+Use it to find comments your system has not answered yet, then queue a reply for each. An empty scan also saves a
+screenshot (section 6, "Screenshots").
 
 ### Commenter IDs and usernames
 
-A comment shows the author's numeric ID only for people without a username. For people with a username, the API
-opens their profile once to find the numeric ID (a reply always tries; a scan tries for at most 15 new people,
+A comment shows the author's numeric ID only for people without a username. For people with a username (or shown
+only by a `/people/{name}/pfbid...` link), the API opens their profile once to find the numeric ID (a reply always tries; a scan tries for at most 15 new people,
 the rest keep only their `username` until a later scan or reply finds the ID). Messaging works by numeric ID,
 so prefer `userId`; when it is `null`, a reply to that person's comment fills it in.
 
@@ -238,8 +255,8 @@ so prefer `userId`; when it is `null`, a reply to that person's comment fills it
 
 | Call | Purpose |
 |------|---------|
-| `GET /api/Comments/commenters?pageId=...` | Everyone seen commenting on the page's posts, newest first. |
-| `GET /api/Comments/commenters/{recipientId}?pageId=...` | `200` with the entry if a message to them is allowed, `404` if not. `recipientId` is a numeric ID or a username. |
+| `GET /api/Comments/commenters[?pageId=...]` | Everyone seen commenting on the page's posts, newest first. |
+| `GET /api/Comments/commenters/{recipientId}[?pageId=...]` | `200` with the entry if a message to them is allowed, `404` if not. `recipientId` is a numeric ID or a username. |
 
 ```json
 { "pageId": "61597051743674", "userId": "100006012242994", "username": null, "name": "Sara Ali",
@@ -254,26 +271,103 @@ The rule can be turned off on the server with `Facebook__Messaging__OnlyToCommen
 
 ---
 
-## 5. Errors in failed jobs
+## 5. Posts: the page's posts and their saved comments
+
+`POST /api/Posts/scan` reads the page's latest posts from its feed, as the page. With `includeComments` it also
+opens each post and reads its comments, like `POST /api/Comments/scan` for every post: their authors join the
+commenters list. Nothing is posted, so it does not count against the daily cap. It runs in the same queue.
+
+```json
+{ "pageId": "61560667386827", "maxPosts": 10, "includeComments": true, "maxCommentsPerPost": 50, "includeReplies": false }
+```
+
+| Field | Default | Notes |
+|-------|---------|-------|
+| `pageId` | default page | |
+| `maxPosts` | 10 | 1–50. The feed is scrolled until this many posts are read or no more load. |
+| `includeComments` | false | Also read each post's comments. Takes about 20–60 s per post. |
+| `maxCommentsPerPost` | 50 | 1–500. |
+| `includeReplies` | false | Also open collapsed reply threads. |
+
+Poll `GET /api/Posts/jobs/{jobId}` (statuses as for comments). When `Done`:
+
+```json
+{
+  "jobId": "…", "status": "Done", "pageId": "61560667386827",
+  "posts": [
+    { "postId": "122244405068355579", "storyId": "122244405068355579", "videoId": "1648910123599480",
+      "pfbid": null, "photoId": null, "type": "reel",
+      "url": "https://www.facebook.com/reel/1648910123599480/",
+      "text": "13 مليون و500 ألف… فرصة تملك ما لازم تمرق عليك!…", "age": "3h",
+      "comments": [ { "commentId": "1712981567196172", "parentCommentId": null,
+                      "author": { "userId": "100…", "username": "ab.lwy.alhwrany", "name": "اب لؤي الحوراني" },
+                      "text": "شو يعني مليار و300مليون بيطلعو", "byPage": false } ],
+      "commentsError": null }
+  ],
+  "pageUrl": "https://www.facebook.com/profile.php?id=61560667386827",
+  "notes": ["Read 10 posts at …"]
+}
+```
+
+| Post field | Meaning |
+|------------|---------|
+| `postId` | Pass this as `postId` to `/api/Comments/scan` and `/api/Comments/reply`. The post's own numeric ID when known, else its reel/video ID, else its pfbid. |
+| `storyId` | The post's own numeric ID (comment IDs refer to it). |
+| `videoId` | The reel or video ID (`type` `reel` or `video`). |
+| `type` | `reel`, `video`, `photo` or `post`. |
+| `text` | As the feed shows it; Facebook cuts long texts (they end with `…`). |
+| `age` | As Facebook shows it (`3h`, `2d`, or a date). It is relative to the time of the scan. |
+| `comments` / `commentsError` | Only with `includeComments`. `commentsError` says why a post's comments could not be read. |
+
+### Saved posts and comments
+
+Every posts scan and comment scan is saved on the server's volume (`posts.json`), so it survives restarts and can
+be read at once, without opening a browser:
+
+| Call | Purpose |
+|------|---------|
+| `GET /api/Posts[?pageId=...]` | The saved posts, in the feed order of the last scan, without comments (`commentCount` says how many are saved). |
+| `GET /api/Posts/{postId}[?pageId=...]` | One post with every comment saved for it. `postId` may be any of its IDs (`postId`, `storyId`, `videoId`, `pfbid`, `photoId`) or its URL. `404` if not saved yet. |
+
+Comments are added up across scans: a comment seen once stays saved even if a later scan stops before reaching it.
+These saved lists show what the API has read; they are not live: scan again to see new posts and comments.
+
+A typical schedule: every 15–30 minutes, `POST /api/Posts/scan` with `includeComments: true` and a small
+`maxPosts` (e.g. 5), then compare the comments with the ones your system already answered.
+
+---
+
+## 6. Errors in failed jobs
 
 When `status` is `Failed`, `errorMessage` says why. What your system should do:
 
 | `errorMessage` starts with | Meaning | What to do |
 |-----------------------------|---------|-----------|
 | `Daily send limit reached` | Daily cap hit. | Don't retry today. Hold the reply, or hand it to a human. |
-| `Not logged in to Facebook` | No valid session (logged out, or Facebook ended it). | Alert an admin to log in (section 7). Retry after login. |
+| `Not logged in to Facebook` | No valid session (logged out, or Facebook ended it). | Alert an admin to log in (section 8). Retry after login. |
 | `A Facebook login is in progress` | An admin is logging in right now. | Retry in a few minutes. |
 | `No 'Switch' control found for page` | The account isn't an admin of `pageId`, or the page ID is wrong. | Fix the configuration. Don't retry. |
 | `Clicked Switch, but the session is not acting as page` | The page switch didn't take effect. | Retry once; if it repeats, alert an admin. |
 | `The session is acting as page` | You sent without `pageId` while the account is on a page. | Always send `pageId`. |
 | `Could not find the message box` | No conversation with `recipientId`, or Facebook didn't load it. | Check the recipient ID. Retry once at most. |
 | `Recipient ... has not commented` / `pageId is required` | The messaging rule refused it (normally caught earlier, as `403`). | Reply to or scan their comment first. |
-| `Post ... is not available on page` | Wrong post ID, deleted post, or not a post of this page. | Fix the IDs. Don't retry. |
-| `Comment ... was not found on the post` | Deleted or hidden comment, or wrong comment ID. | Don't retry, or retry once if the comment is very new. |
+| `Post ... is not available on page` / `Post ... belongs to` | Wrong post ID, deleted post, or not a post of this page. | Fix the IDs. Don't retry. |
+| `Comment ... was not found on the post` | Deleted or hidden comment, or wrong comment ID. The message lists what was tried. | Don't retry, or retry once if the comment is very new. Check the screenshot. |
 | `Comment ... was written by the page itself` | You tried to reply to the page's own comment. | Don't retry. |
 | `No 'Reply' control found under comment` | Comments are turned off, or Facebook's layout changed. | Alert an admin; check the screenshot. |
 | `Clicked Reply, but no reply box opened` / `the reply text is still in the box` | The reply was not posted. | Retry once later; then alert an admin. |
 | anything else | Unexpected (timeouts, Facebook layout change). | Retry once later; then alert an admin. The server saves a screenshot. |
+
+### Screenshots
+
+When a job fails, or a scan finds no comments or no posts, the server saves a screenshot of what the browser
+showed (the newest 30 are kept):
+
+| Call | Purpose |
+|------|---------|
+| `GET /api/Diagnostics/screenshots` | List, newest first: `name`, `kind` (`error`, `comments-empty`, `posts-empty`), `takenAtUtc`, `url`, `note` (the error or what was tried). |
+| `GET /api/Diagnostics/screenshots/latest` | The newest screenshot (PNG). |
+| `GET /api/Diagnostics/screenshots/{name}` | One screenshot (PNG). |
 
 ### Retrying safely
 
@@ -286,7 +380,7 @@ There is **no idempotency key**: two requests with the same text send two messag
 
 ---
 
-## 6. Recommended integration flow
+## 7. Recommended integration flow
 
 ```
 incoming message (from your own source)
@@ -301,13 +395,13 @@ POST /api/Messages/send ──► store jobId with the conversation
 poll GET /api/Messages/jobs/{jobId} every 10 s
         │
         ├─ Sent   → mark the conversation as answered
-        └─ Failed → handle by errorMessage (section 5)
+        └─ Failed → handle by errorMessage (section 6)
 ```
 
 For comments:
 
 ```
-new comment on a page post (from your own source, or found by POST /api/Comments/scan)
+new comment on a page post (from your own source, or found by POST /api/Posts/scan with includeComments)
         │
         ▼
 smart-reply engine decides the public reply (and, if needed, a private follow-up)
@@ -316,7 +410,7 @@ smart-reply engine decides the public reply (and, if needed, a private follow-up
 POST /api/Comments/reply ──► poll GET /api/Comments/jobs/{jobId}
         │
         ├─ Done   → commenter.userId is now allowed: POST /api/Messages/send with it, if needed
-        └─ Failed → handle by errorMessage (section 5)
+        └─ Failed → handle by errorMessage (section 6)
 ```
 
 Guidelines:
@@ -330,7 +424,7 @@ Guidelines:
 
 ---
 
-## 7. Session endpoints (for an admin, not for the smart-reply engine)
+## 8. Session endpoints (for an admin, not for the smart-reply engine)
 
 The Facebook login is done once by a person, through these endpoints. Your system only needs `check`
 to know whether sending will work. Full steps are in `DEPLOY_RAILWAY.md`.
@@ -356,7 +450,7 @@ Don't let an automated system send credentials or codes, or answer a CAPTCHA, on
 
 ---
 
-## 8. Code examples
+## 9. Code examples
 
 ### curl
 
@@ -482,7 +576,7 @@ async function waitForJob(jobId, maxWaitMs = 30 * 60 * 1000) {
 
 ---
 
-## 9. Limits and risks to know
+## 10. Limits and risks to know
 
 - **One message at a time.** All sends share one Facebook session and one browser, so throughput is low
   (roughly 15–40 per hour at default pacing, and at most the daily cap). This is not built for bulk messaging.
@@ -490,7 +584,7 @@ async function waitForJob(jobId, maxWaitMs = 30 * 60 * 1000) {
   commenters list are kept).
 - **Comments are read from Facebook's web page.** Finding comments, their authors and the Reply button depends on
   Facebook's page layout, which changes without notice. When that happens, comment jobs fail with the errors in
-  section 5 and need a code update.
+  section 6 and need a code update.
 - **Facebook can end the session at any time** (security checks, password change, datacenter IP checks).
   Watch for `Not logged in to Facebook` and alert an admin.
 - **Facebook's terms.** Automating a personal account through a browser is against them and can get the account

@@ -9,6 +9,7 @@ namespace FbMessenger.Api.Controllers;
 /// Public replies to comments on the page's posts, and the list of people who commented. Replies and scans run in
 /// the same background queue as messages (one browser action at a time); replies also share the pacing and the
 /// daily cap. Only someone in the commenters list can be sent a private message.
+/// pageId is optional everywhere: Facebook:DefaultPageId is used when it is empty.
 /// </summary>
 [ApiController]
 [Route("api/[controller]")]
@@ -44,7 +45,7 @@ public class CommentsController : ControllerBase
 
         try
         {
-            request.PageId = FacebookIds.PageId(request.PageId);
+            request.PageId = _automation.ResolvePageId(request.PageId);
             request.PostId = FacebookIds.PostId(request.PageId, request.PostId);
             request.CommentId = FacebookIds.CommentId(request.CommentId);
         }
@@ -72,7 +73,7 @@ public class CommentsController : ControllerBase
     {
         try
         {
-            request.PageId = FacebookIds.PageId(request.PageId);
+            request.PageId = _automation.ResolvePageId(request.PageId);
             request.PostId = FacebookIds.PostId(request.PageId, request.PostId);
         }
         catch (ArgumentException ex)
@@ -103,14 +104,16 @@ public class CommentsController : ControllerBase
     [HttpGet("commenters")]
     [ProducesResponseType(typeof(IReadOnlyList<Commenter>), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    public ActionResult<IReadOnlyList<Commenter>> Commenters([FromQuery] string pageId)
+    public ActionResult<IReadOnlyList<Commenter>> Commenters([FromQuery] string? pageId)
     {
-        if (string.IsNullOrWhiteSpace(pageId))
+        try
         {
-            return BadRequest(new { error = "pageId is required" });
+            return Ok(_commenters.List(_automation.ResolvePageId(pageId)));
         }
-
-        return Ok(_commenters.List(pageId.Trim()));
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
     }
 
     /// <summary>
@@ -121,16 +124,21 @@ public class CommentsController : ControllerBase
     [ProducesResponseType(typeof(Commenter), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public ActionResult<Commenter> Commenter(string recipientId, [FromQuery] string pageId)
+    public ActionResult<Commenter> Commenter(string recipientId, [FromQuery] string? pageId)
     {
-        if (string.IsNullOrWhiteSpace(pageId))
+        string page;
+        try
         {
-            return BadRequest(new { error = "pageId is required" });
+            page = _automation.ResolvePageId(pageId);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
         }
 
-        var entry = _commenters.Find(pageId.Trim(), recipientId);
+        var entry = _commenters.Find(page, recipientId);
         return entry is null
-            ? NotFound(new { error = $"{recipientId} has not commented on a post of page {pageId.Trim()} (as far as this service knows)" })
+            ? NotFound(new { error = $"{recipientId} has not commented on a post of page {page} (as far as this service knows)" })
             : Ok(entry);
     }
 }

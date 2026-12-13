@@ -3,7 +3,7 @@ using System.Threading.Channels;
 
 namespace FbMessenger.Api.Services;
 
-public enum JobKind { Message, CommentReply, CommentScan }
+public enum JobKind { Message, CommentReply, CommentScan, PostScan }
 
 public enum JobState { Queued, Running, Succeeded, Failed }
 
@@ -26,7 +26,7 @@ public class AutomationJob
 }
 
 /// <summary>
-/// Every browser action (message, comment reply, comment scan) runs in the background, one at a time, through this
+/// Every browser action (message, comment reply, comment scan, posts scan) runs in the background, one at a time, through this
 /// one queue: they share one Facebook session and one browser profile, and sends share the pacing and daily cap.
 /// An HTTP request never waits minutes for pacing (hosting proxies such as Railway's cut long requests).
 /// Jobs are kept in memory for 24 hours.

@@ -28,6 +28,13 @@ public class CommentJobResponse
     /// <summary>Scan jobs, when done: the comments read from the post.</summary>
     public IReadOnlyList<ScannedComment>? Comments { get; set; }
 
+    /// <summary>Scan jobs, when done: the post's own numeric ID, when its comments revealed it (e.g. for a reel ID).</summary>
+    public string? StoryId { get; set; }
+
+    /// <summary>Scan jobs, when done: where the browser read the comments, and what it tried (to diagnose an empty scan).</summary>
+    public string? PageUrl { get; set; }
+    public IReadOnlyList<string>? Notes { get; set; }
+
     public DateTime CreatedAtUtc { get; set; }
     public DateTime? CompletedAtUtc { get; set; }
 
@@ -36,13 +43,7 @@ public class CommentJobResponse
         var response = new CommentJobResponse
         {
             JobId = job.Id,
-            Status = job.State switch
-            {
-                JobState.Queued => CommentJobStatus.Queued,
-                JobState.Running => CommentJobStatus.Running,
-                JobState.Succeeded => CommentJobStatus.Done,
-                _ => CommentJobStatus.Failed
-            },
+            Status = StatusOf(job.State),
             ErrorMessage = job.Error,
             CreatedAtUtc = job.CreatedAtUtc,
             CompletedAtUtc = job.CompletedAtUtc
@@ -71,9 +72,20 @@ public class CommentJobResponse
                 break;
             case CommentScanResult scan:
                 response.Comments = scan.Comments;
+                response.StoryId = scan.StoryId;
+                response.PageUrl = scan.PageUrl;
+                response.Notes = scan.Notes;
                 break;
         }
 
         return response;
     }
+
+    public static CommentJobStatus StatusOf(JobState state) => state switch
+    {
+        JobState.Queued => CommentJobStatus.Queued,
+        JobState.Running => CommentJobStatus.Running,
+        JobState.Succeeded => CommentJobStatus.Done,
+        _ => CommentJobStatus.Failed
+    };
 }
