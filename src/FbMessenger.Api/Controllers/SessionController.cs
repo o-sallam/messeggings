@@ -8,7 +8,8 @@ namespace FbMessenger.Api.Controllers;
 /// <summary>
 /// Facebook login without a screen. Typical flow:
 /// POST login → if "ApprovalRequired", tap the shown number in the Facebook notification on your phone;
-/// if "CodeRequired", POST code; if "ActionRequired", look at GET screenshot and POST click.
+/// if "CodeRequired", POST code; if "ActionRequired", look at GET screenshot and POST click;
+/// if "ChallengeRequired" (CAPTCHA), POST click its start button, then GET challenge and POST challenge/click.
 /// Poll GET /api/session until the state is "LoggedIn".
 /// </summary>
 [ApiController]
@@ -97,6 +98,34 @@ public class SessionController : ControllerBase
 
         return File(await _login.ScreenshotAsync(), "image/png");
     }
+
+    /// <summary>
+    /// For a CAPTCHA (state "ChallengeRequired"): a screenshot with each picture tile outlined and numbered 1, 2, 3...
+    /// from the top-left, left to right, row by row. The X-Tile-Count header gives the number of tiles (0 when the
+    /// screen has none, e.g. before the challenge starts).
+    /// </summary>
+    [HttpGet("challenge")]
+    [ProducesResponseType(typeof(FileContentResult), StatusCodes.Status200OK, "image/png")]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> Challenge()
+    {
+        if (!_login.IsActive)
+        {
+            return NotFound(new { error = "No login is in progress." });
+        }
+
+        var (png, tiles) = await _login.ChallengeScreenshotAsync();
+        Response.Headers["X-Tile-Count"] = tiles.ToString();
+        return File(png, "image/png");
+    }
+
+    /// <summary>
+    /// Clicks CAPTCHA tiles by number, e.g. {"tiles": [2, 5]}, or one point of the screenshot, e.g. {"x": 640, "y": 420}
+    /// (for arrows or a Submit button). A person decides what to click; the API only clicks.
+    /// </summary>
+    [HttpPost("challenge/click")]
+    public Task<IActionResult> ChallengeClick([FromBody] ChallengeClickRequest request) =>
+        Run(() => _login.ClickChallengeAsync(request.Tiles, request.X, request.Y));
 
     [HttpPost("cancel")]
     public async Task<ActionResult<LoginStatus>> Cancel() => Ok(await _login.CancelAsync());

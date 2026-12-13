@@ -341,15 +341,18 @@ to know whether sending will work. Full steps are in `DEPLOY_RAILWAY.md`.
 | `GET /api/session` | Status of the current login: `state`, `message`, `approvalNumber`, `buttons`. |
 | `POST /api/session/login` | `{ "email", "password" }`. Starts a login. |
 | `POST /api/session/code` | `{ "code": "123456" }`. Enters a security code. |
-| `POST /api/session/click` | `{ "text": "Trust this device" }`. Clicks a button by its exact name. |
+| `POST /api/session/click` | `{ "text": "Trust this device" }`. Clicks a button by its exact name (also inside frames). |
+| `GET /api/session/challenge` | CAPTCHA screenshot with the tiles numbered 1, 2, 3... from the top-left, row by row. |
+| `POST /api/session/challenge/click` | `{ "tiles": [3] }` or `{ "x": 640, "y": 420 }`. Clicks CAPTCHA tiles or a point. |
 | `GET /api/session/screenshot` | PNG of the login browser. `404` when no login is running. |
 | `POST /api/session/cancel` | Cancels a login. |
 | `DELETE /api/session` | Logs out (deletes the saved session). |
 
 Login states: `Idle`, `InProgress`, `ApprovalRequired` (tap `approvalNumber`, e.g. 84, in the Facebook
-notification on your phone), `CodeRequired`, `ActionRequired`, `LoggedIn`, `Failed`, `Cancelled`, `TimedOut`.
+notification on your phone), `CodeRequired`, `ActionRequired`, `ChallengeRequired` (a CAPTCHA: see
+`DEPLOY_RAILWAY.md`), `LoggedIn`, `Failed`, `Cancelled`, `TimedOut`.
 
-Don't let an automated system send credentials or codes on its own. A person should handle login.
+Don't let an automated system send credentials or codes, or answer a CAPTCHA, on its own. A person should handle login.
 
 ---
 

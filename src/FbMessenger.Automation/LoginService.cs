@@ -16,7 +16,8 @@ public enum LoginState
     LoggedIn,
     Failed,
     Cancelled,
-    TimedOut
+    TimedOut,
+    ChallengeRequired // a "prove you're human" check (CAPTCHA): a person solves it through screenshots and clicks
 }
 
 public sealed record LoginStatus(
@@ -49,6 +50,66 @@ public sealed class LoginService : IAsyncDisposable
     // The label of a code box ("Code", "Enter code", "الرمز", "كود").
     private static readonly Regex CodeLabel =
         new(@"^\s*(enter (the |security |login )?)?code\s*$|^\s*(أدخل )?(ال)?(رمز|كود)", RegexOptions.IgnoreCase);
+
+    // A CAPTCHA: Arkose Labs (Facebook's "MatchKey"), hCaptcha or reCAPTCHA frames, or a heading asking to prove you're human.
+    private static readonly Regex ChallengeFrameUrl =
+        new(@"arkoselabs|funcaptcha|hcaptcha|recaptcha|/captcha", RegexOptions.IgnoreCase);
+
+    private static readonly Regex ChallengeHeading =
+        new(@"human|captcha|not a robot|إنسان|روبوت", RegexOptions.IgnoreCase);
+
+    // Extra time given to the login each time a person acts on it (code, click, challenge), since solving by
+    // screenshots is slow.
+    private static readonly TimeSpan ActivityExtension = TimeSpan.FromMinutes(5);
+
+    // Finds the tiles of a picture challenge in this frame: the largest group of visible, same-sized, roughly square
+    // clickable elements (2-25 of them). Returns the elements; the caller orders them by position.
+    private const string FindTilesScript = @"() => {
+      const visible = el => {
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width >= 40 && r.height >= 40 && r.width / r.height < 2.5 && r.height / r.width < 2.5 &&
+          s.visibility !== 'hidden' && s.display !== 'none' && r.bottom > 0 && r.right > 0;
+      };
+      const candidates = [...document.querySelectorAll('button, a[href], [role=button], [role=img], [role=option], li, img, canvas, [tabindex]')]
+        .filter(visible);
+      const groups = new Map();
+      for (const el of candidates) {
+        const r = el.getBoundingClientRect();
+        const key = Math.round(r.width / 6) + 'x' + Math.round(r.height / 6);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(el);
+      }
+      let best = [], bestArea = 0;
+      for (const group of groups.values()) {
+        // Keep the outermost element when a tile and its own image are both candidates.
+        const tiles = group.filter(el => !group.some(other => other !== el && other.contains(el)));
+        if (tiles.length < 2 || tiles.length > 25) continue;
+        const r = tiles[0].getBoundingClientRect();
+        const area = r.width * r.height;
+        if (tiles.length > best.length || (tiles.length === best.length && area > bestArea)) { best = tiles; bestArea = area; }
+      }
+      return best;
+    }";
+
+    // Draws a numbered box over each tile, in the top page (above the challenge frames), for the screenshot.
+    private const string DrawTileNumbersScript = @"boxes => {
+      const root = document.createElement('div');
+      root.id = '__fbm_tiles';
+      root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647';
+      boxes.forEach((b, i) => {
+        const frame = document.createElement('div');
+        frame.style.cssText = `position:fixed;left:${b.x}px;top:${b.y}px;width:${b.width}px;height:${b.height}px;` +
+          'outline:2px solid #e11d48;outline-offset:-2px';
+        const label = document.createElement('div');
+        label.textContent = String(i + 1);
+        label.style.cssText = `position:fixed;left:${b.x + 4}px;top:${b.y + 4}px;min-width:24px;height:24px;padding:0 5px;` +
+          'box-sizing:border-box;border-radius:12px;background:#e11d48;color:#fff;font:bold 15px/24px sans-serif;' +
+          'text-align:center;box-shadow:0 0 0 2px #fff';
+        root.append(frame, label);
+      });
+      document.documentElement.appendChild(root);
+    }";
 
     // Pages that only ask for a code, whatever their markup (Facebook's newer "auth_platform/codesubmit" screens).
     private static readonly Regex CodePageUrl = new(@"codesubmit|two_factor|approvals_code", RegexOptions.IgnoreCase);
@@ -260,6 +321,7 @@ public sealed class LoginService : IAsyncDisposable
             }
 
             _logger.LogInformation("Security code submitted");
+            ExtendDeadline();
             _lastSubmitUtc = DateTime.UtcNow;
             SetStatus(LoginState.InProgress, "Code submitted. Waiting for Facebook...");
         }
@@ -319,7 +381,10 @@ public sealed class LoginService : IAsyncDisposable
         return await page.EvaluateAsync<bool>(FocusIsEditableScript);
     }
 
-    /// <summary>Clicks a visible button or link by its exact name, e.g. "Try another way" or "Trust this device".</summary>
+    /// <summary>
+    /// Clicks a visible button or link by its exact name, e.g. "Try another way", "Trust this device", or the start
+    /// button of a CAPTCHA ("البدء"). Looks in the page and in its frames, where CAPTCHAs are shown.
+    /// </summary>
     public async Task<LoginStatus> ClickAsync(string name)
     {
         await _opLock.WaitAsync();
@@ -327,13 +392,23 @@ public sealed class LoginService : IAsyncDisposable
         {
             var page = RequireActivePage();
             var exact = new Regex($@"^\s*{Regex.Escape(name.Trim())}\s*$", RegexOptions.IgnoreCase);
-            var target = page.GetByRole(AriaRole.Button, new() { NameRegex = exact })
-                .Or(page.GetByRole(AriaRole.Link, new() { NameRegex = exact }))
-                .Or(page.GetByText(name.Trim(), new() { Exact = true }))
-                .Filter(new() { Visible = true })
-                .First;
 
-            if (!await target.IsVisibleAsync())
+            ILocator? target = null;
+            foreach (var frame in page.Frames)
+            {
+                var candidate = frame.GetByRole(AriaRole.Button, new() { NameRegex = exact })
+                    .Or(frame.GetByRole(AriaRole.Link, new() { NameRegex = exact }))
+                    .Or(frame.GetByText(name.Trim(), new() { Exact = true }))
+                    .Filter(new() { Visible = true })
+                    .First;
+                if (await candidate.IsVisibleAsync())
+                {
+                    target = candidate;
+                    break;
+                }
+            }
+
+            if (target is null)
             {
                 throw new ArgumentException(
                     $"No visible button or link named '{name}'. Visible buttons: {string.Join(" | ", _status.Buttons)}");
@@ -342,6 +417,7 @@ public sealed class LoginService : IAsyncDisposable
             await Human.PauseAsync(400, 1200);
             await target.ClickAsync();
             _logger.LogInformation("Clicked '{Name}' on the login page", name);
+            ExtendDeadline();
             _lastSubmitUtc = DateTime.UtcNow;
             SetStatus(LoginState.InProgress, $"Clicked '{name}'. Waiting for Facebook...");
         }
@@ -352,6 +428,174 @@ public sealed class LoginService : IAsyncDisposable
 
         return await WaitWhileInProgressAsync(TimeSpan.FromSeconds(20));
     }
+
+    /// <summary>
+    /// Screenshot for solving a CAPTCHA: each tile of a picture challenge is outlined and numbered 1, 2, 3... from
+    /// the top-left, left to right, row by row. Returns the PNG and the number of tiles (0 when none are found).
+    /// </summary>
+    public async Task<(byte[] Png, int Tiles)> ChallengeScreenshotAsync()
+    {
+        await _opLock.WaitAsync();
+        try
+        {
+            var page = RequireActivePage();
+            ExtendDeadline();
+            var tiles = await FindTilesAsync(page);
+            if (tiles.Count == 0)
+            {
+                return (await page.ScreenshotAsync(), 0);
+            }
+
+            await page.EvaluateAsync(DrawTileNumbersScript,
+                tiles.Select(t => new { x = t.X, y = t.Y, width = t.Width, height = t.Height }).ToArray());
+            try
+            {
+                return (await page.ScreenshotAsync(), tiles.Count);
+            }
+            finally
+            {
+                await page.EvaluateAsync("() => document.getElementById('__fbm_tiles')?.remove()");
+            }
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Clicks CAPTCHA tiles by their numbers on the challenge screenshot, in order, or one point (x, y) of the
+    /// screenshot (for arrows, "Submit", or anything not found as a tile). Clicks move the mouse like a person.
+    /// </summary>
+    public async Task<LoginStatus> ClickChallengeAsync(IReadOnlyList<int>? tiles, int? x, int? y)
+    {
+        await _opLock.WaitAsync();
+        try
+        {
+            var page = RequireActivePage();
+            if (tiles is { Count: > 0 })
+            {
+                foreach (var number in tiles)
+                {
+                    // Found again before every click: a round can change the screen.
+                    var boxes = await FindTilesAsync(page);
+                    if (boxes.Count == 0)
+                    {
+                        throw new ArgumentException(
+                            "No tiles found on the screen now. Check GET /api/session/challenge, or send x and y instead.");
+                    }
+
+                    if (number < 1 || number > boxes.Count)
+                    {
+                        throw new ArgumentException($"Tile {number} does not exist: the screen has tiles 1 to {boxes.Count}.");
+                    }
+
+                    var box = boxes[number - 1];
+                    await HumanClickAsync(page,
+                        box.X + box.Width * (0.5 + (Random.Shared.NextDouble() - 0.5) * 0.4),
+                        box.Y + box.Height * (0.5 + (Random.Shared.NextDouble() - 0.5) * 0.4));
+                    _logger.LogInformation("Clicked challenge tile {Number} of {Count}", number, boxes.Count);
+                    await Human.PauseAsync(800, 1800);
+                }
+            }
+            else if (x is not null && y is not null)
+            {
+                var size = page.ViewportSize;
+                if (x < 0 || y < 0 || (size is not null && (x >= size.Width || y >= size.Height)))
+                {
+                    throw new ArgumentException(
+                        $"x and y must be inside the screenshot ({size?.Width ?? 0}x{size?.Height ?? 0}).");
+                }
+
+                await HumanClickAsync(page, x.Value, y.Value);
+                _logger.LogInformation("Clicked challenge point ({X}, {Y})", x, y);
+            }
+            else
+            {
+                throw new ArgumentException("Send tiles (for example [2, 5]), or x and y from the screenshot.");
+            }
+
+            ExtendDeadline();
+            _lastSubmitUtc = DateTime.UtcNow;
+            SetStatus(LoginState.InProgress, "Clicked. Waiting for Facebook...");
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+
+        return await WaitWhileInProgressAsync(TimeSpan.FromSeconds(10));
+    }
+
+    /// <summary>The challenge tiles, in screen coordinates, ordered top-left first, left to right, row by row.</summary>
+    private static async Task<List<PageBox>> FindTilesAsync(IPage page)
+    {
+        var best = new List<PageBox>();
+        foreach (var frame in page.Frames)
+        {
+            var found = new List<PageBox>();
+            try
+            {
+                var array = await frame.EvaluateHandleAsync(FindTilesScript);
+                var properties = await array.GetPropertiesAsync();
+                foreach (var (key, handle) in properties)
+                {
+                    if (!int.TryParse(key, out _) || handle.AsElement() is not { } element)
+                    {
+                        continue;
+                    }
+
+                    if (await element.BoundingBoxAsync() is { } box)
+                    {
+                        found.Add(new PageBox(box.X, box.Y, box.Width, box.Height));
+                    }
+                }
+            }
+            catch (PlaywrightException)
+            {
+                continue; // a frame that navigated or closed while being read
+            }
+
+            if (found.Count > best.Count)
+            {
+                best = found;
+            }
+        }
+
+        var rows = new List<List<PageBox>>();
+        foreach (var box in best.OrderBy(b => b.Y))
+        {
+            var row = rows.LastOrDefault();
+            if (row is not null && Math.Abs(row[0].Y - box.Y) < box.Height / 2)
+            {
+                row.Add(box);
+            }
+            else
+            {
+                rows.Add(new List<PageBox> { box });
+            }
+        }
+
+        return rows.SelectMany(row => row.OrderBy(b => b.X)).ToList();
+    }
+
+    private static async Task HumanClickAsync(IPage page, double x, double y)
+    {
+        await page.Mouse.MoveAsync((float)x, (float)y, new() { Steps = Human.Between(8, 20) });
+        await Human.PauseAsync(80, 250);
+        await page.Mouse.ClickAsync((float)x, (float)y, new() { Delay = Human.Between(40, 120) });
+    }
+
+    private void ExtendDeadline()
+    {
+        var extended = DateTime.UtcNow + ActivityExtension;
+        if (extended > _deadlineUtc)
+        {
+            _deadlineUtc = extended;
+        }
+    }
+
+    private sealed record PageBox(float X, float Y, float Width, float Height);
 
     /// <summary>PNG of what the login browser shows now.</summary>
     public async Task<byte[]> ScreenshotAsync()
@@ -448,12 +692,31 @@ public sealed class LoginService : IAsyncDisposable
             return;
         }
 
-        var info = await page.EvaluateAsync<JsonElement>(InspectPageScript);
-        var heading = info.GetProperty("heading").GetString();
-        var number = info.GetProperty("number").ValueKind == JsonValueKind.String ? info.GetProperty("number").GetString() : null;
-        var codeInput = info.GetProperty("codeInput").GetBoolean();
-        var passwordVisible = info.GetProperty("passwordVisible").GetBoolean();
-        var buttons = info.GetProperty("buttons").EnumerateArray().Select(b => b.GetString() ?? "").Where(b => b != "").ToList();
+        // CAPTCHAs and some prompts are drawn in frames: read every frame, the top page first.
+        var infos = new List<JsonElement> { await page.EvaluateAsync<JsonElement>(InspectPageScript) };
+        foreach (var frame in page.Frames.Where(f => f != page.MainFrame))
+        {
+            try
+            {
+                infos.Add(await frame.EvaluateAsync<JsonElement>(InspectPageScript));
+            }
+            catch (PlaywrightException)
+            {
+                // a frame that navigated or closed while being read
+            }
+        }
+
+        string? Text(JsonElement info, string name) =>
+            info.GetProperty(name).ValueKind == JsonValueKind.String ? info.GetProperty(name).GetString() : null;
+
+        var heading = infos.Select(i => Text(i, "heading")).FirstOrDefault(h => !string.IsNullOrWhiteSpace(h));
+        var number = infos.Select(i => Text(i, "number")).FirstOrDefault(n => n is not null);
+        var codeInput = infos.Any(i => i.GetProperty("codeInput").GetBoolean());
+        var passwordVisible = infos[0].GetProperty("passwordVisible").GetBoolean();
+        var buttons = infos.SelectMany(i => i.GetProperty("buttons").EnumerateArray())
+            .Select(b => b.GetString() ?? "").Where(b => b != "").Distinct().Take(30).ToList();
+        var challenge = page.Frames.Any(f => ChallengeFrameUrl.IsMatch(f.Url)) ||
+                        (heading is not null && ChallengeHeading.IsMatch(heading));
         var sinceSubmit = DateTime.UtcNow - _lastSubmitUtc;
 
         if (passwordVisible && url.Contains("/login", StringComparison.OrdinalIgnoreCase))
@@ -466,6 +729,14 @@ public sealed class LoginService : IAsyncDisposable
             SetStatus(LoginState.ActionRequired,
                 "Still on the login page: the email or password may be wrong, or Facebook shows a prompt. " +
                 "Check GET /api/session/screenshot, then start the login again or click a button.",
+                buttons: buttons, url: url);
+        }
+        else if (challenge)
+        {
+            SetStatus(LoginState.ChallengeRequired,
+                $"Facebook asks to prove you're human (CAPTCHA){Describe(heading)}. Start it with POST /api/session/click " +
+                "(its button, e.g. \"البدء\"), then look at GET /api/session/challenge (tiles numbered from the top-left) " +
+                "and send POST /api/session/challenge/click with {\"tiles\": [n]} or {\"x\": .., \"y\": ..}.",
                 buttons: buttons, url: url);
         }
         else if (codeInput || CodePageUrl.IsMatch(url))

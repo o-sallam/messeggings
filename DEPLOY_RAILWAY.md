@@ -32,6 +32,7 @@ The answer has a `state`. Repeat `GET /api/session` until it is `LoggedIn`:
 | `ApprovalRequired` | Open the Facebook notification on your phone and tap the number in `approvalNumber` (e.g. `84`). |
 | `CodeRequired` | `POST /api/session/code` with `{"code":"123456"}` (SMS, authenticator app or email code). |
 | `ActionRequired` | Look at `GET /api/session/screenshot`, then `POST /api/session/click` with `{"text":"<button name>"}` using a name from `buttons` (e.g. "Try another way", "Trust this device"). |
+| `ChallengeRequired` | A CAPTCHA ("prove you're human"). You solve it; the API only clicks. See below. |
 | `LoggedIn` | Done. The session is saved in the volume. |
 | `Failed` / `TimedOut` / `Cancelled` | Start again with `POST /api/session/login`. |
 
@@ -42,7 +43,25 @@ curl -s -X POST $API/api/session/code -H "X-Api-Key: $KEY" -H 'Content-Type: app
 curl -s $API/api/session/check -H "X-Api-Key: $KEY"                               # {"loggedIn":true,"actingAsPageId":...}
 ```
 
-A login waits up to 10 minutes (`Facebook__ApiLoginTimeoutSeconds`). The password is only typed into Facebook's
+### Solving a CAPTCHA (`ChallengeRequired`)
+
+1. Start it: `POST /api/session/click` with its button from `buttons`, e.g. `{"text":"البدء"}`.
+2. Look at `GET /api/session/challenge`: a screenshot with every picture tile outlined and numbered
+   **1 at the top-left, then left to right, then the next row** (header `X-Tile-Count` = number of tiles).
+3. Click your answer: `POST /api/session/challenge/click` with `{"tiles":[3]}` (several: `[2,5]`, clicked in order).
+   For anything that is not a tile (arrows, Submit), send a point of the screenshot instead: `{"x":640,"y":420}`.
+4. Repeat 2–3 for every round, until `GET /api/session` leaves `ChallengeRequired`.
+
+```bash
+curl -s $API/api/session/challenge -H "X-Api-Key: $KEY" -o challenge.png
+curl -s -X POST $API/api/session/challenge/click -H "X-Api-Key: $KEY" -H 'Content-Type: application/json' -d '{"tiles":[3]}'
+```
+
+Facebook shows a CAPTCHA when it doubts the login (a datacenter IP, an automated browser, several attempts in a
+short time). Don't start logins again and again: each attempt makes the next one more suspicious.
+
+A login waits up to 10 minutes (`Facebook__ApiLoginTimeoutSeconds`); each code, click or challenge action gives it
+at least 5 more minutes. The password is only typed into Facebook's
 form; it is not stored or logged.
 
 To switch accounts: `DELETE /api/session` (deletes the profile), then log in again.

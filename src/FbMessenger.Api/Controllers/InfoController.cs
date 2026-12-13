@@ -13,10 +13,23 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.1.1";
+    public const string Version = "1.2.0";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.2.0",
+            date = "2026-12-13",
+            changes = new[]
+            {
+                "Login: new state ChallengeRequired for a CAPTCHA, solved by a person through screenshots.",
+                "Added GET /api/session/challenge: screenshot with the CAPTCHA tiles numbered from the top-left.",
+                "Added POST /api/session/challenge/click: clicks tiles by number ({\"tiles\": [2, 5]}) or a point ({\"x\", \"y\"}).",
+                "POST /api/session/click also finds buttons inside frames (e.g. the CAPTCHA's start button).",
+                "Each login action (code, click, challenge) gives the login 5 more minutes."
+            }
+        },
         new
         {
             version = "1.1.1",
