@@ -111,7 +111,8 @@ public sealed class PostStore
                 entry.Pfbid = post.Pfbid ?? entry.Pfbid;
                 entry.PhotoId = post.PhotoId ?? entry.PhotoId;
                 entry.PostId = entry.StoryId ?? post.PostId;
-                entry.Type = post.Type;
+                // A reel can show in the feed as a plain post or a video: keep what opening it showed.
+                entry.Type = entry.Type is "reel" or "video" && post.Type is "post" or "video" ? entry.Type : post.Type;
                 entry.Url = post.Url ?? entry.Url;
                 entry.Text = post.Text ?? entry.Text;
                 entry.Age = post.Age ?? entry.Age;
@@ -126,10 +127,12 @@ public sealed class PostStore
     /// <summary>
     /// Saves the comments read from a post: new ones are added, known ones updated, and comments not shown this
     /// time are kept (a scan may stop before the end). storyId is the post's numeric ID if the comments revealed it;
-    /// videoId the reel/video ID the browser showed, so the post can be found by the ID it was asked for.
+    /// videoId the reel/video ID the browser showed, so the post can be found by the ID it was asked for; type
+    /// "reel" or "video" when the post opened as one (the feed may show a reel as a plain post).
     /// </summary>
     public void SaveComments(
-        string pageId, string postId, string? storyId, string? videoId, IReadOnlyList<ScannedComment> comments)
+        string pageId, string postId, string? storyId, string? videoId, IReadOnlyList<ScannedComment> comments,
+        string? type = null)
     {
         lock (_lock)
         {
@@ -151,7 +154,7 @@ public sealed class PostStore
             if (videoId is not null && videoId != entry.StoryId)
             {
                 entry.VideoId ??= videoId;
-                entry.Type ??= "video";
+                entry.Type = type == "reel" || entry.Type is null or "post" ? type ?? "video" : entry.Type;
             }
 
             if (postId.StartsWith("pfbid", StringComparison.Ordinal))

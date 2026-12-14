@@ -259,6 +259,7 @@ public sealed class LoginService : IAsyncDisposable
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Login could not be started");
+                await SaveDiagnosticAsync("login-failed", ex.Message);
                 await CloseAsync(NewStatus(LoginState.Failed, $"Login could not be started: {ex.Message}"));
                 throw;
             }
@@ -655,12 +656,20 @@ public sealed class LoginService : IAsyncDisposable
                 if (DateTime.UtcNow > _deadlineUtc)
                 {
                     _logger.LogWarning("Login timed out");
+                    await SaveDiagnosticAsync("login-timeout", _status.Message);
                     await CloseAsync(NewStatus(LoginState.TimedOut,
                         $"The login was not finished within {_loginTimeout.TotalMinutes:0} minutes. Start again."));
                     return;
                 }
 
+                var before = (_status.State, _status.Message);
                 await InspectAsync();
+
+                // Each new screen that waits for a person is also kept in /api/Diagnostics/screenshots.
+                if ((_status.State, _status.Message) != before && DiagnosticKind(_status.State) is { } kind)
+                {
+                    await SaveDiagnosticAsync(kind, _status.Message);
+                }
 
                 if (_status.State == LoginState.LoggedIn)
                 {
@@ -808,6 +817,33 @@ public sealed class LoginService : IAsyncDisposable
         if (finalStatus is not null)
         {
             _status = finalStatus;
+        }
+    }
+
+    private static string? DiagnosticKind(LoginState state) => state switch
+    {
+        LoginState.ApprovalRequired => "login-approval",
+        LoginState.CodeRequired => "login-code",
+        LoginState.ActionRequired => "login-action",
+        LoginState.ChallengeRequired => "login-challenge",
+        _ => null
+    };
+
+    /// <summary>Saves what the login browser shows to the diagnostic screenshots. Never throws.</summary>
+    private async Task SaveDiagnosticAsync(string kind, string? note)
+    {
+        if (_page is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await Screenshots.SaveAsync(_page, _session.StateDir, kind, note);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not save a login screenshot");
         }
     }
 

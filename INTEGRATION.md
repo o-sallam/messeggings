@@ -164,9 +164,10 @@ on another page's or person's post are never counted as comments on your page. A
 page's posts below it; only the comments of the requested post are kept (each comment link names its post).
 
 **Reels and videos:** Facebook opens a reel in its reel viewer, where comments are hidden until the comment button
-is pressed. The API presses it; if comments still don't show, it opens the same video as a video page
-(`/{pageId}/videos/{id}`), which lists them. A reel has two IDs: the reel/video ID (in its URL) and the post's own
-numeric ID, which comment IDs refer to. Either works as `postId`; a scan returns the post's own ID as `storyId`.
+(named "Comment, 182 comments") opens the comments panel. The API presses it and scrolls the panel to load more
+comments, up to `maxComments`; it reads only the open reel's comments, not those of the next reels. If there is no
+such button, it opens the same video as a video page (`/{pageId}/videos/{id}`). A reel has two IDs: the reel/video ID
+(in its URL) and the post's own numeric ID. Either works as `postId`; a scan returns the post's own ID as `storyId`.
 
 ### Reply to a comment
 
@@ -237,9 +238,12 @@ The comments are also saved with the post (`GET /api/Posts/{postId}`). `storyId`
 
 ```json
 "storyId": "122244405068355579",
-"pageUrl": "https://www.facebook.com/61560667386827/videos/1648910123599480/",
-"notes": ["Opened https://www.facebook.com/reel/1648910123599480", "Clicked 'Comment'"]
+"pageUrl": "https://www.facebook.com/reel/1648910123599480",
+"notes": ["Opened https://www.facebook.com/reel/1648910123599480", "Clicked 'Comment, 182 comments'"]
 ```
+
+When nothing is found, the last note says what the page showed, for example
+`No comments visible; comment links: 0, articles: 0, dialogs: 0; comment controls: button 'Comment' at 820,600`.
 
 Use it to find comments your system has not answered yet, then queue a reply for each. An empty scan also saves a
 screenshot (section 6, "Screenshots").
@@ -314,7 +318,7 @@ Poll `GET /api/Posts/jobs/{jobId}` (statuses as for comments). When `Done`:
 | `postId` | Pass this as `postId` to `/api/Comments/scan` and `/api/Comments/reply`. The post's own numeric ID when known, else its reel/video ID, else its pfbid. |
 | `storyId` | The post's own numeric ID (comment IDs refer to it). |
 | `videoId` | The reel or video ID (`type` `reel` or `video`). |
-| `type` | `reel`, `video`, `photo` or `post`. |
+| `type` | `reel`, `video`, `photo` or `post`. Logged in, the feed may show a reel as a plain post (`post`, or `video` when it has a player); once a comment scan has opened it, it is listed as `reel` with its `videoId`. |
 | `text` | As the feed shows it; Facebook cuts long texts (they end with `…`). |
 | `age` | As Facebook shows it (`3h`, `2d`, or a date). It is relative to the time of the scan. |
 | `comments` / `commentsError` | Only with `includeComments`. `commentsError` says why a post's comments could not be read. |
@@ -361,11 +365,11 @@ When `status` is `Failed`, `errorMessage` says why. What your system should do:
 ### Screenshots
 
 When a job fails, or a scan finds no comments or no posts, the server saves a screenshot of what the browser
-showed (the newest 30 are kept):
+showed. A login saves each screen that waits for you (a code, an approval, a CAPTCHA). The newest 30 are kept:
 
 | Call | Purpose |
 |------|---------|
-| `GET /api/Diagnostics/screenshots` | List, newest first: `name`, `kind` (`error`, `comments-empty`, `posts-empty`), `takenAtUtc`, `url`, `note` (the error or what was tried). |
+| `GET /api/Diagnostics/screenshots` | List, newest first: `name`, `kind` (`error`, `comments-empty`, `posts-empty`, and during a login `login-code`, `login-approval`, `login-challenge`, `login-action`, `login-timeout`, `login-failed`), `takenAtUtc`, `url`, `note` (the error or what was tried). |
 | `GET /api/Diagnostics/screenshots/latest` | The newest screenshot (PNG). |
 | `GET /api/Diagnostics/screenshots/{name}` | One screenshot (PNG). |
 

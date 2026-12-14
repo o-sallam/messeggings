@@ -13,10 +13,23 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.3.0";
+    public const string Version = "1.3.1";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.3.1",
+            date = "2026-12-14",
+            changes = new[]
+            {
+                "Fixed: a comment scan of a reel returned 0 comments with \"No comments visible\". The reel viewer's button is named \"Comment, 182 comments\"; it is now recognized (English and Arabic UI), and the comments panel is scrolled to load more.",
+                "Reels: only the open reel's comments are read (not the preloaded next/previous reels), the viewer is never scrolled on to the next reel, and storyId stays the post's own ID.",
+                "A reel is listed as type \"reel\" with its videoId in GET /api/Posts once a scan has opened it; a feed post with a video player is \"video\".",
+                "A scan that finds no comments says in notes what the page showed (comment links, comment controls with their names), next to the comments-empty screenshot.",
+                "Login screens that wait for you (code, approval, CAPTCHA, unknown screen, timeout) are saved in GET /api/Diagnostics/screenshots as login-*."
+            }
+        },
         new
         {
             version = "1.3.0",

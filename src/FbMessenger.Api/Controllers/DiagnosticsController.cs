@@ -5,7 +5,9 @@ namespace FbMessenger.Api.Controllers;
 
 /// <summary>
 /// Screenshots the browser saved when a job failed or a scan found nothing ("error", "comments-empty",
-/// "posts-empty"), to see what Facebook showed on the server. The newest 30 are kept.
+/// "posts-empty"), and each login screen that waits for a person ("login-code", "login-approval", "login-action",
+/// "login-challenge", "login-timeout", "login-failed"), to see what Facebook showed on the server. The newest 30
+/// are kept. For the login screen as it is right now, use GET /api/session/screenshot.
 /// </summary>
 [ApiController]
 [Route("api/[controller]")]

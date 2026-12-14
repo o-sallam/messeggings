@@ -30,13 +30,14 @@ public class FacebookAutomation
         new(@"((view|see) (all )?(\d+ )?(more )?repl(y|ies))|(عرض (كل |جميع )?(الردود|ردود|رد|ردًا|الرد))",
             RegexOptions.IgnoreCase);
 
-    // Controls that show a post's comments: the comment count ("12 comments", "١٢ تعليقًا") and, in the reel viewer,
-    // the "Comment" button that opens the comments panel.
+    // Controls that show a post's comments: the comment count ("12 comments", "١٢ تعليقًا") and the "Comment" button.
+    // In the reel viewer that button opens the comments panel and is named with its count: "Comment, 182 comments"
+    // (Arabic UI: "تعليق، ١٨٢ تعليقًا"). A comment itself ("Comment by ...") is an article, not a button.
     private static readonly Regex CommentCountName =
         new(@"^\s*[\d٠-٩][\d٠-٩.,]*\s*[KkMmألف]*\s*(comments?|تعليقات|تعليقًا|تعليق)\s*$", RegexOptions.IgnoreCase);
 
     private static readonly Regex CommentButtonName =
-        new(@"^\s*(comment|comments|leave a comment|write a comment|تعليق|التعليقات|اكتب تعليقًا|أضف تعليقًا)\s*$",
+        new(@"^\s*(comment|comments|leave a comment|write a comment|تعليق|التعليقات|اكتب تعليقًا|أضف تعليقًا)\s*([,،:]\s*[\d٠-٩].*)?$",
             RegexOptions.IgnoreCase);
 
     // A reel or video ID in the URL the browser ended up on.
@@ -257,11 +258,44 @@ public class FacebookAutomation
         text = text.replace(/[….\s]*(See more|عرض المزيد)\s*$/i, '…').trim();
 
         if (!(storyId || videoId || pfbid || photoId)) continue;
+        // Logged in, a reel in the feed may carry no /reel/ link: its player still marks it as a video.
+        if (!type && unit.querySelector('video')) type = 'video';
         out.push({ unit: Number(unit.getAttribute('data-fbm-unit')), storyId, videoId, pfbid, photoId,
           type: type || 'post', url, text: text || null, age });
       }
       document.body.setAttribute('data-fbm-units', String(next));
       return out;
+    }";
+
+    // Scrolls the box that holds the comments (e.g. a reel's comments panel) to its end, so the next comments load.
+    // Only an inner scrolling box is scrolled, never the page: in the reel viewer, scrolling the page moves to
+    // the next reel. Returns false when there is no such box or it is already at its end.
+    private const string ScrollCommentsScript = @"() => {
+      const marked = [...document.querySelectorAll('[data-fbm-comment]')];
+      const last = marked[marked.length - 1] || [...document.querySelectorAll('a[href*=""comment_id=""]')].pop();
+      if (!last) return false;
+      for (let el = last.parentElement; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+        const style = getComputedStyle(el);
+        if (!/(auto|scroll)/.test(style.overflowY) || el.scrollHeight <= el.clientHeight + 20) continue;
+        const before = el.scrollTop;
+        el.scrollTop = el.scrollHeight;
+        return el.scrollTop > before;
+      }
+      return false;
+    }";
+
+    // Describes what a page shows about comments, for the notes of a scan that found none: how many comment
+    // links, articles and dialogs there are, and the visible controls whose name mentions comments.
+    private const string DescribeCommentsScript = @"() => {
+      const name = e => (e.getAttribute('aria-label') || e.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 60);
+      const controls = [...document.querySelectorAll('[role=button], [role=link], a[href]')]
+        .filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && /comment|تعليق/i.test(name(e)); })
+        .slice(0, 8)
+        .map(e => { const r = e.getBoundingClientRect();
+          return `${e.getAttribute('role') || e.tagName.toLowerCase()} '${name(e)}' at ${Math.round(r.left)},${Math.round(r.top)}`; });
+      const count = s => document.querySelectorAll(s).length;
+      return `comment links: ${count('a[href*=""comment_id=""]')}, articles: ${count('[role=article]')}, ` +
+        `dialogs: ${count('[role=dialog]')}; comment controls: ${controls.length ? controls.join('; ') : 'none'}`;
     }";
 
     private readonly SessionManager _sessionManager;
@@ -379,7 +413,8 @@ public class FacebookAutomation
                 throw new InvalidOperationException($"Comment {commentId} was written by the page itself; not replying to it.");
             }
 
-            var storyId = comment.PostId ?? postId;
+            // The post's own ID as the posts read saved it; a reel's comment links may name another ID.
+            var storyId = _posts.Find(pageId, postId)?.StoryId ?? comment.PostId ?? postId;
 
             // The comment is on the page's post: record its author now, even if the reply below fails.
             if (comment.Author.UserId is not null || comment.Author.Username is not null)
@@ -464,6 +499,9 @@ public class FacebookAutomation
             var posts = await ReadFeedAsync(page, pageId, maxPosts, timeoutSec, notes);
             var feedUrl = page.Url;
             _posts.SaveFeed(pageId, posts);
+
+            // A reel may look like a plain post in the feed; a comment scan that opened it learned its type.
+            posts = posts.Select(post => WithStoredType(pageId, post)).ToList();
             _logger.LogInformation("✅ Found {Count} posts of page {PageId}", posts.Count, pageId);
 
             if (posts.Count == 0)
@@ -486,9 +524,9 @@ public class FacebookAutomation
                     await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
                     var scan = await ScanPostCommentsAsync(
                         context, page, pageId, post.PostId, maxCommentsPerPost, includeReplies, timeoutSec, budget);
-                    var updated = scan.StoryId is not null && post.StoryId is null
+                    var updated = WithStoredType(pageId, scan.StoryId is not null && post.StoryId is null
                         ? post with { StoryId = scan.StoryId, PostId = scan.StoryId }
-                        : post;
+                        : post);
                     items.Add(new PostScanItem(updated, scan.Comments,
                         scan.Comments.Count == 0 && scan.Notes is { Count: > 0 } ? string.Join(" | ", scan.Notes) : null));
                 }
@@ -512,28 +550,76 @@ public class FacebookAutomation
         var notes = new List<string>();
         await OpenCommentsAsync(page, pageId, postId, commentId: null, timeoutSec, notes);
 
+        // The reel or video the post opened as. The reel viewer can move to the next reel; its comments are not
+        // this post's, so loading stops if that happens.
+        var openedUrl = page.Url;
+        var videoId = VideoIdOf(openedUrl);
+        var inReelViewer = IsReelViewer(openedUrl);
+
         // A post page also shows more of the page's posts below it, with their comments. Comment links name their
         // post, so only the comments of this post are kept: the post is known from the feed, or is the post ID
         // asked for, or else the post of the first comment on the page (the post itself is at the top).
-        var storyId = _posts.Find(pageId, postId)?.StoryId;
+        // A post that opened in the reel viewer was asked for by its own ID (or by the reel's).
+        var known = _posts.Find(pageId, postId);
+        var storyId = known?.StoryId
+            ?? (inReelViewer && postId != videoId && !postId.StartsWith("pfbid", StringComparison.Ordinal) ? postId : null);
+        var ownIds = new HashSet<string?> { null, postId, known?.VideoId, videoId };
+        var acceptedReelPost = false;
         async Task<List<RawComment>> ReadOwnCommentsAsync()
         {
             var all = await ReadCommentsAsync(page);
             storyId ??= all.Any(c => c.PostId == postId)
                 ? postId
                 : all.Select(c => c.PostId).FirstOrDefault(id => id is not null);
-            return all.Where(c => c.PostId is null || c.PostId == storyId).ToList();
+            var own = all.Where(c => ownIds.Contains(c.PostId) || c.PostId == storyId).ToList();
+
+            // The reel viewer shows one comments panel, the open reel's. If its comment links name a post ID of
+            // their own (one for all of them), they are still this reel's comments.
+            var named = all.Select(c => c.PostId).Distinct().ToList();
+            if (own.Count == 0 && inReelViewer && named is [{ } reelPost])
+            {
+                if (!acceptedReelPost)
+                {
+                    notes.Add($"Comments in the reel's panel name post {reelPost}; kept as this reel's");
+                    acceptedReelPost = true;
+                }
+
+                ownIds.Add(reelPost);
+                return all;
+            }
+
+            return own;
         }
 
         var comments = await ReadOwnCommentsAsync();
         for (var round = 0; round < MaxMoreCommentsClicks && comments.Count < maxComments; round++)
         {
-            if (!await ClickLoadMoreAsync(page, includeReplies))
+            if (!await LoadMoreCommentsAsync(page, includeReplies))
             {
                 break;
             }
 
+            if (inReelViewer && VideoIdOf(page.Url) != videoId)
+            {
+                notes.Add($"The reel viewer moved on to {page.Url}; stopped loading comments");
+                break;
+            }
+
+            var before = comments.Count;
             comments = await ReadOwnCommentsAsync();
+            if (comments.Count <= before && !await LoadedMoreAfterWaitAsync())
+            {
+                break;
+            }
+        }
+
+        // Comments can take a moment to render after a click or a scroll: one more look before giving up.
+        async Task<bool> LoadedMoreAfterWaitAsync()
+        {
+            var count = comments.Count;
+            await Human.PauseAsync(1500, 2500);
+            comments = await ReadOwnCommentsAsync();
+            return comments.Count > count;
         }
 
         var result = new List<ScannedComment>();
@@ -550,15 +636,34 @@ public class FacebookAutomation
             result.Add(new ScannedComment(raw.CommentId, raw.ParentCommentId, author, raw.Text, byPage));
         }
 
-        _posts.SaveComments(pageId, postId, storyId, VideoIdOf(page.Url), result);
+        var type = inReelViewer ? "reel" : videoId is not null ? "video" : null;
+        _posts.SaveComments(pageId, postId, storyId, videoId, result, type);
         _logger.LogInformation("✅ Scanned {Count} comments on post {PostId}", result.Count, postId);
 
         if (result.Count == 0)
         {
+            if (!notes.Any(n => n.StartsWith(NoCommentsVisible, StringComparison.Ordinal)))
+            {
+                notes.Add($"No comments of this post among those shown; {await DescribeCommentsAsync(page)}");
+            }
+
             await SaveScreenshotAsync(page, "comments-empty", string.Join(" | ", notes));
         }
 
-        return new CommentScanResult(result, storyId, page.Url, notes);
+        return new CommentScanResult(result, storyId, openedUrl, notes);
+    }
+
+    /// <summary>The post's type as a comment scan saved it (a reel can look like a plain post in the feed).</summary>
+    private PagePost WithStoredType(string pageId, PagePost post)
+    {
+        var stored = _posts.Find(pageId, post.PostId);
+        if (stored is null)
+        {
+            return post;
+        }
+
+        var type = stored.Type is "reel" or "video" && post.Type is "post" or "video" ? stored.Type : post.Type;
+        return post with { Type = type, VideoId = post.VideoId ?? stored.VideoId };
     }
 
     /// <summary>
@@ -872,22 +977,33 @@ public class FacebookAutomation
 
     /// <summary>
     /// Opens the post and makes its comments visible. A photo or text post shows them under the post. A reel opens
-    /// in the reel viewer, where they stay hidden until the "Comment" button opens the comments panel; if that does
-    /// not work, the same video is opened as a video page (/{pageId}/videos/{id}), which lists comments beside it.
-    /// Returns false when no comment showed up (the post may have none). notes records what was tried.
+    /// in the reel viewer, where they stay hidden until the "Comment, N comments" button opens the comments panel.
+    /// If no such control is found, the same video is opened as a video page (/{pageId}/videos/{id}), which lists
+    /// comments beside it when Facebook does not send it back to the reel viewer.
+    /// Returns false when no comment showed up (the post may have none). notes records what was tried and, then,
+    /// what the page showed (comment controls, comment links), which goes with the comments-empty screenshot.
     /// </summary>
     private async Task<bool> OpenCommentsAsync(
         IPage page, string pageId, string postId, string? commentId, int timeoutSec, List<string> notes)
     {
         await OpenPostAsync(page, pageId, postId, commentId, timeoutSec);
         notes.Add($"Opened {page.Url}");
-        if (await WaitForAnyCommentAsync(page, 8) || await TryShowCommentsAsync(page, notes))
+        if (await WaitForAnyCommentAsync(page, 8))
         {
             return true;
         }
 
+        var (shown, clicked) = await TryShowCommentsAsync(page, notes);
+        if (shown)
+        {
+            return true;
+        }
+
+        // A reel whose comments panel opened but shows no comment has none to show: its video page would only
+        // send the browser back to the same reel.
         var videoId = VideoIdOf(page.Url) ?? _posts.Find(pageId, postId)?.VideoId;
-        if (videoId is not null && !page.Url.Contains($"/{pageId}/videos/", StringComparison.Ordinal))
+        var reelPanelOpened = clicked && IsReelViewer(page.Url);
+        if (videoId is not null && !reelPanelOpened && !page.Url.Contains($"/{pageId}/videos/", StringComparison.Ordinal))
         {
             var url = $"{FacebookHome}/{pageId}/videos/{videoId}/";
             if (commentId is not null)
@@ -901,21 +1017,25 @@ public class FacebookAutomation
             await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
             EnsureOwnedByPage(page.Url, pageId, postId);
             notes.Add($"Opened {page.Url}");
-            if (await WaitForAnyCommentAsync(page, 8) || await TryShowCommentsAsync(page, notes))
+            if (await WaitForAnyCommentAsync(page, 8) || (await TryShowCommentsAsync(page, notes)).Shown)
             {
                 return true;
             }
         }
 
-        notes.Add("No comments visible");
+        notes.Add($"{NoCommentsVisible}; {await DescribeCommentsAsync(page)}");
         return false;
     }
 
+    private const string NoCommentsVisible = "No comments visible";
+
     /// <summary>
-    /// Clicks what shows the comments: the comment count, the "Comment" button (opens a reel's comments panel), or
-    /// "View more comments". Then scrolls, since comments under a video load when they come into view.
+    /// Clicks what shows the comments: the comment count, the "Comment" button (in the reel viewer,
+    /// "Comment, N comments", which opens the comments panel), or "View more comments". Outside the reel viewer it
+    /// then scrolls, since comments under a video load when they come into view; in the reel viewer scrolling would
+    /// move to the next reel. Shown: comments appeared. Clicked: a control was clicked.
     /// </summary>
-    private async Task<bool> TryShowCommentsAsync(IPage page, List<string> notes)
+    private async Task<(bool Shown, bool Clicked)> TryShowCommentsAsync(IPage page, List<string> notes)
     {
         var candidates = new[]
         {
@@ -926,9 +1046,10 @@ public class FacebookAutomation
                 .Or(page.GetByRole(AriaRole.Link, new() { NameRegex = MoreCommentsName }))
         };
 
+        var clicked = false;
         foreach (var candidate in candidates)
         {
-            var control = await FirstVisibleAsync(candidate);
+            var control = await FirstOnScreenAsync(page, candidate);
             if (control is null)
             {
                 continue;
@@ -940,6 +1061,7 @@ public class FacebookAutomation
             {
                 await control.ClickAsync(new() { Timeout = 5000 });
                 notes.Add($"Clicked '{name}'");
+                clicked = true;
             }
             catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
             {
@@ -947,10 +1069,15 @@ public class FacebookAutomation
                 continue;
             }
 
-            if (await WaitForAnyCommentAsync(page, 6))
+            if (await WaitForAnyCommentAsync(page, IsReelViewer(page.Url) ? 10 : 6))
             {
-                return true;
+                return (true, true);
             }
+        }
+
+        if (IsReelViewer(page.Url))
+        {
+            return (false, clicked);
         }
 
         for (var i = 0; i < 3; i++)
@@ -962,25 +1089,60 @@ public class FacebookAutomation
         if (await WaitForAnyCommentAsync(page, 3))
         {
             notes.Add("Comments appeared after scrolling");
-            return true;
+            return (true, clicked);
         }
 
-        return false;
+        return (false, clicked);
     }
 
-    private static async Task<ILocator?> FirstVisibleAsync(ILocator locator)
+    /// <summary>
+    /// The first visible match whose centre is on screen, else the first visible one. The reel viewer keeps the
+    /// next and previous reels (with their own buttons) in the page, off screen.
+    /// </summary>
+    private static async Task<ILocator?> FirstOnScreenAsync(IPage page, ILocator locator)
     {
+        var viewport = page.ViewportSize;
+        ILocator? firstVisible = null;
         var count = Math.Min(await locator.CountAsync(), 10);
         for (var i = 0; i < count; i++)
         {
             var item = locator.Nth(i);
-            if (await item.IsVisibleAsync())
+            if (!await item.IsVisibleAsync())
+            {
+                continue;
+            }
+
+            var box = await item.BoundingBoxAsync();
+            if (viewport is null || (box is not null && CentreOnScreen(box, viewport)))
             {
                 return item;
             }
+
+            firstVisible ??= item;
         }
 
-        return null;
+        return firstVisible;
+
+        static bool CentreOnScreen(LocatorBoundingBoxResult box, PageViewportSizeResult viewport)
+        {
+            var x = box.X + box.Width / 2;
+            var y = box.Y + box.Height / 2;
+            return x >= 0 && x <= viewport.Width && y >= 0 && y <= viewport.Height;
+        }
+    }
+
+    private static bool IsReelViewer(string url) => url.Contains("facebook.com/reel/", StringComparison.OrdinalIgnoreCase);
+
+    private static async Task<string> DescribeCommentsAsync(IPage page)
+    {
+        try
+        {
+            return await page.EvaluateAsync<string>(DescribeCommentsScript);
+        }
+        catch (PlaywrightException ex)
+        {
+            return $"could not describe the page: {ex.Message.Split('\n')[0]}";
+        }
     }
 
     /// <summary>Waits for the comment to be shown, loading more comments and replies while it is not.</summary>
@@ -1003,7 +1165,7 @@ public class FacebookAutomation
                     $"Tried: {string.Join(" | ", notes)}. See GET /api/Diagnostics/screenshots.");
             }
 
-            if (loads < MaxMoreCommentsClicks && await ClickLoadMoreAsync(page, includeReplies: true))
+            if (loads < MaxMoreCommentsClicks && await LoadMoreCommentsAsync(page, includeReplies: true))
             {
                 loads++;
                 continue;
@@ -1011,6 +1173,26 @@ public class FacebookAutomation
 
             await page.WaitForTimeoutAsync(1500);
         }
+    }
+
+    /// <summary>
+    /// Loads more comments: clicks "View more comments" (or "View replies"), else scrolls the box that holds the
+    /// comments, such as a reel's comments panel, which loads more as it scrolls. False when neither was possible.
+    /// </summary>
+    private async Task<bool> LoadMoreCommentsAsync(IPage page, bool includeReplies)
+    {
+        if (await ClickLoadMoreAsync(page, includeReplies))
+        {
+            return true;
+        }
+
+        if (!await page.EvaluateAsync<bool>(ScrollCommentsScript))
+        {
+            return false;
+        }
+
+        await Human.PauseAsync(1500, 3000); // let the next comments load
+        return true;
     }
 
     private static async Task<bool> WaitForAnyCommentAsync(IPage page, int timeoutSec)
