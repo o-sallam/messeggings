@@ -13,10 +13,22 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.4.0";
+    public const string Version = "1.5.0";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.5.0",
+            date = "2026-12-14",
+            changes = new[]
+            {
+                "POST /api/Posts/scan also reads the page's Reels tab (includeReels, default true): every reel up to maxPosts is listed, also those the feed read did not reach, newest first together with the feed's posts, each post once.",
+                "Reels come back as type \"reel\" with their videoId and their post's storyId (postId = storyId) in the posts read itself, without a comment scan opening them first. A feed video that is a reel is \"reel\", not \"video\". This comes from Facebook's data about the posts, which ties each reel ID to its post ID.",
+                "Posts carry createdAtUtc (when they were published) when Facebook's data says; in the scan result and in GET /api/Posts.",
+                "A read of 30 posts with the Reels tab takes about 30-60 s (one more page than before); set includeReels false for the feed only."
+            }
+        },
         new
         {
             version = "1.4.0",

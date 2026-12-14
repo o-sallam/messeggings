@@ -29,6 +29,9 @@ public sealed record PagePost
     /// <summary>The post's age as Facebook shows it ("3h", "2d", a date), when it could be read.</summary>
     public string? Age { get; init; }
 
+    /// <summary>When the post was published, from Facebook's data about it (null when it did not say).</summary>
+    public DateTime? CreatedUtc { get; init; }
+
     public IEnumerable<string> Ids()
     {
         foreach (var id in new[] { StoryId, VideoId, Pfbid, PhotoId })
@@ -59,8 +62,12 @@ public sealed class StoredPost
     public string? Url { get; set; }
     public string? Text { get; set; }
     public string? Age { get; set; }
+    public DateTime? CreatedUtc { get; set; }
 
-    /// <summary>Place in the page's feed at the last posts scan (0 = top). Null for a post only seen by a comment scan.</summary>
+    /// <summary>
+    /// Place in the last posts scan's list (0 = newest; the feed and the Reels tab together). Null for a post only
+    /// seen by a comment scan.
+    /// </summary>
     public int? FeedPosition { get; set; }
 
     public DateTime FirstSeenUtc { get; set; }
@@ -96,7 +103,10 @@ public sealed class PostStore
         _store = store;
     }
 
-    /// <summary>Saves the posts of one feed read, in feed order. Posts seen before keep their comments.</summary>
+    /// <summary>
+    /// Saves the posts of one posts read (the feed and the Reels tab), newest first. Posts seen before keep their
+    /// comments.
+    /// </summary>
     public void SaveFeed(string pageId, IReadOnlyList<PagePost> posts)
     {
         lock (_lock)
@@ -123,6 +133,7 @@ public sealed class PostStore
                 entry.Url = post.Url ?? entry.Url;
                 entry.Text = post.Text ?? entry.Text;
                 entry.Age = post.Age ?? entry.Age;
+                entry.CreatedUtc = post.CreatedUtc ?? entry.CreatedUtc;
                 entry.FeedPosition = i;
                 entry.LastSeenUtc = now;
             }
@@ -254,6 +265,7 @@ public sealed class PostStore
         Url = p.Url,
         Text = p.Text,
         Age = p.Age,
+        CreatedUtc = p.CreatedUtc,
         FeedPosition = p.FeedPosition,
         FirstSeenUtc = p.FirstSeenUtc,
         LastSeenUtc = p.LastSeenUtc,

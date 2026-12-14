@@ -47,7 +47,7 @@ public class PostsController : ControllerBase
 
         var job = _queue.Enqueue(JobKind.PostScan, request, async () =>
             await _automation.ScanPostsAsync(request.PageId, request.MaxPosts, request.IncludeComments,
-                request.MaxCommentsPerPost, request.IncludeReplies, request.TimeoutSeconds));
+                request.MaxCommentsPerPost, request.IncludeReplies, request.TimeoutSeconds, request.IncludeReels));
         _logger.LogInformation("Queued posts scan job {JobId} for page {PageId}", job.Id, request.PageId);
 
         return AcceptedAtAction(nameof(GetJob), new { jobId = job.Id }, PostJobResponse.From(job));

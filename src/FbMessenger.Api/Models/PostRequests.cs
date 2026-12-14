@@ -17,5 +17,11 @@ public class ScanPostsRequest
     /// <summary>With includeComments: also open collapsed reply threads.</summary>
     public bool IncludeReplies { get; set; }
 
+    /// <summary>
+    /// Also read the page's Reels tab (default true): reels the feed did not reach are listed too, and every reel
+    /// comes back as type "reel" with its videoId. Turn off for a faster read of the feed only.
+    /// </summary>
+    public bool IncludeReels { get; set; } = true;
+
     public int TimeoutSeconds { get; set; } = 60;
 }

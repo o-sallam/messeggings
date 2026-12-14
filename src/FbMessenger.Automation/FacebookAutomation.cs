@@ -487,13 +487,15 @@ public class FacebookAutomation
     }
 
     /// <summary>
-    /// Reads the page's latest posts from its feed (as the page), saves them, and with includeComments also reads
-    /// each post's comments (recording their authors as commenters). Nothing is posted, so it does not count
-    /// against the daily cap.
+    /// Reads the page's latest posts from its feed and its Reels tab (as the page), saves them, and with
+    /// includeComments also reads each post's comments (recording their authors as commenters). Nothing is posted,
+    /// so it does not count against the daily cap. The feed shows a reel as a plain post; Facebook's data about the
+    /// posts (see StoryHarvest) ties each reel to its post, so a reel comes back once, as type "reel" with its
+    /// videoId and its post's storyId.
     /// </summary>
     public async Task<PostScanResult> ScanPostsAsync(
         string pageId, int maxPosts = 10, bool includeComments = false, int maxCommentsPerPost = 50,
-        bool includeReplies = false, int timeoutSec = 60)
+        bool includeReplies = false, int timeoutSec = 60, bool includeReels = true)
     {
         timeoutSec = Math.Clamp(timeoutSec, 10, 120);
         maxPosts = Math.Clamp(maxPosts, 1, 50);
@@ -505,8 +507,37 @@ public class FacebookAutomation
         return await WithBrowserAsync(pageId, async (context, page) =>
         {
             var notes = new List<string>();
-            var posts = await ReadFeedAsync(page, pageId, maxPosts, timeoutSec, notes);
-            var feedUrl = page.Url;
+            var harvest = new StoryHarvest();
+            harvest.Watch(page);
+            List<PagePost> posts;
+            string feedUrl;
+            try
+            {
+                var feed = await ReadFeedAsync(page, pageId, maxPosts, timeoutSec, notes, harvest);
+                feedUrl = page.Url;
+                var reels = new List<string>();
+                if (includeReels)
+                {
+                    try
+                    {
+                        await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+                        reels = await ReadReelsTabAsync(page, pageId, maxPosts, timeoutSec, notes, harvest);
+                    }
+                    catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+                    {
+                        _logger.LogWarning("Could not read the Reels tab of page {PageId}: {Error}", pageId, ex.Message);
+                        notes.Add($"Reels tab not read: {ex.Message.Split('\n')[0]}");
+                    }
+                }
+
+                await harvest.SettleAsync(TimeSpan.FromSeconds(5));
+                posts = MergePosts(feed, reels, harvest, id => _posts.Find(pageId, id), maxPosts, notes);
+            }
+            finally
+            {
+                harvest.Stop(page);
+            }
+
             _posts.SaveFeed(pageId, posts);
 
             // A reel may look like a plain post in the feed; a comment scan that opened it learned its type.
@@ -678,11 +709,12 @@ public class FacebookAutomation
     /// <summary>
     /// Opens the page's profile and scrolls its feed until maxPosts posts are read or no new ones load.
     /// </summary>
-    private async Task<List<PagePost>> ReadFeedAsync(IPage page, string pageId, int maxPosts, int timeoutSec, List<string> notes)
+    private async Task<List<PagePost>> ReadFeedAsync(
+        IPage page, string pageId, int maxPosts, int timeoutSec, List<string> notes, StoryHarvest harvest)
     {
         var url = $"{FacebookHome}/profile.php?id={pageId}";
         _logger.LogInformation("Opening the page's feed: {Url}", url);
-        await page.GotoAsync(url, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = timeoutSec * 1000 });
+        await harvest.AddAsync(await page.GotoAsync(url, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = timeoutSec * 1000 }));
         await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
 
         try
@@ -743,6 +775,180 @@ public class FacebookAutomation
             }
 
             return list;
+        }
+    }
+
+    /// <summary>
+    /// Opens the page's Reels tab and scrolls it until maxReels reels are listed or no more load. Returns the reel
+    /// IDs, newest first. The tab loads its reels (with their posts' IDs) through GraphQL, which harvest reads.
+    /// </summary>
+    private async Task<List<string>> ReadReelsTabAsync(
+        IPage page, string pageId, int maxReels, int timeoutSec, List<string> notes, StoryHarvest harvest)
+    {
+        var url = $"{FacebookHome}/profile.php?id={pageId}&sk=reels_tab";
+        _logger.LogInformation("Opening the page's Reels tab: {Url}", url);
+        await harvest.AddAsync(await page.GotoAsync(url, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = timeoutSec * 1000 }));
+
+        try
+        {
+            await page.Locator("a[href*='/reel/']").First.WaitForAsync(new()
+            {
+                State = WaitForSelectorState.Attached,
+                Timeout = 15000
+            });
+        }
+        catch (TimeoutException)
+        {
+            notes.Add($"No reels on the Reels tab at {page.Url}");
+            return new List<string>();
+        }
+
+        var reels = new List<string>();
+        var idle = 0;
+        await page.Mouse.MoveAsync(Human.Between(500, 760), Human.Between(350, 550));
+        for (var round = 0; round < MaxFeedScrolls && idle < 3; round++)
+        {
+            var before = reels.Count;
+            foreach (var id in await page.EvaluateAsync<string[]>(ReadReelsScript))
+            {
+                if (!reels.Contains(id))
+                {
+                    reels.Add(id);
+                }
+            }
+
+            if (reels.Count >= maxReels)
+            {
+                break;
+            }
+
+            idle = reels.Count == before ? idle + 1 : 0;
+            await page.Mouse.WheelAsync(0, Human.Between(1400, 2200));
+            await Human.PauseAsync(1500, 3000);
+        }
+
+        reels = reels.Take(maxReels).ToList();
+        notes.Add($"Read {reels.Count} reels at {page.Url}");
+        return reels;
+    }
+
+    // The reel tiles of a page's Reels tab, in page order (newest first). Their links carry ?s=fb_shorts_profile;
+    // when any does, only those count (other /reel/ links on the page are not the page's reels).
+    private const string ReadReelsScript = @"() => {
+      const root = document.querySelector('[role=main]') || document;
+      const links = [...root.querySelectorAll('a[href*=""/reel/""]')];
+      const tiles = links.filter(a => (a.getAttribute('href') || '').includes('fb_shorts_profile'));
+      const ids = [];
+      for (const a of (tiles.length ? tiles : links)) {
+        const m = (a.getAttribute('href') || '').match(/\/reel\/(\d+)/);
+        if (m && !ids.includes(m[1])) ids.push(m[1]);
+      }
+      return ids;
+    }";
+
+    /// <summary>
+    /// Joins the feed's posts and the Reels tab's reels into one list, newest first, each post once. Facebook's
+    /// data (harvest) names each post's video and when it was posted: a feed post whose video is a reel becomes
+    /// type "reel" with its videoId, and a reel of the tab is the feed post of the same post ID. A reel the feed did
+    /// not reach is listed by its post's ID when known (else by its reel ID). Posts are ordered by when they were
+    /// posted; one without a time keeps its place after the post before it in its own list.
+    /// </summary>
+    public static List<PagePost> MergePosts(
+        IReadOnlyList<PagePost> feed, IReadOnlyList<string> reelIds, StoryHarvest harvest,
+        Func<string, StoredPost?> stored, int maxPosts, List<string> notes)
+    {
+        PagePost AsReel(PagePost post, string videoId) => post with
+        {
+            Type = "reel",
+            VideoId = videoId,
+            Url = $"{FacebookHome}/reel/{videoId}/"
+        };
+
+        var posts = new List<PagePost>();
+        foreach (var raw in feed)
+        {
+            var post = raw;
+            var facts = harvest.ByStory(post.StoryId) ?? harvest.ByVideo(post.VideoId);
+            if (facts is not null)
+            {
+                post = post with
+                {
+                    StoryId = post.StoryId ?? facts.StoryId,
+                    PostId = post.StoryId ?? facts.StoryId,
+                    VideoId = post.VideoId ?? facts.VideoId,
+                    CreatedUtc = post.CreatedUtc ?? facts.CreatedUtc
+                };
+            }
+
+            if (post.VideoId is not null && post.Type != "reel" && (harvest.IsReel(post.VideoId) || reelIds.Contains(post.VideoId)))
+            {
+                post = AsReel(post, post.VideoId);
+            }
+
+            posts.Add(post);
+        }
+
+        var matched = 0;
+        var reels = new List<PagePost>();
+        foreach (var reelId in reelIds)
+        {
+            // A reel known from an earlier scan keeps the post ID that scan found, and its text.
+            var facts = harvest.ByVideo(reelId);
+            var known = stored(reelId);
+            var storyId = facts?.StoryId ?? known?.StoryId;
+            var index = posts.FindIndex(p => p.VideoId == reelId || (storyId is not null && p.StoryId == storyId));
+            if (index >= 0)
+            {
+                var post = posts[index];
+                posts[index] = (post.Type == "reel" ? post : AsReel(post, reelId)) with
+                {
+                    CreatedUtc = post.CreatedUtc ?? facts?.CreatedUtc
+                };
+                matched++;
+                continue;
+            }
+
+            if (reels.Any(r => r.VideoId == reelId))
+            {
+                continue;
+            }
+
+            reels.Add(new PagePost
+            {
+                PostId = storyId ?? reelId,
+                StoryId = storyId,
+                VideoId = reelId,
+                Type = "reel",
+                Url = $"{FacebookHome}/reel/{reelId}/",
+                Text = known?.Text,
+                Age = known?.Age,
+                CreatedUtc = facts?.CreatedUtc ?? known?.CreatedUtc
+            });
+        }
+
+        if (reelIds.Count > 0)
+        {
+            notes.Add($"Reels tab: {reelIds.Count} reels, {matched} of them in the feed read, {reels.Count} added");
+        }
+
+        // Newest first. A post without a time sorts as the one before it in its own list (feed or Reels tab).
+        var ordered = Keyed(posts, 0).Concat(Keyed(reels, 1))
+            .OrderByDescending(x => x.Key)
+            .ThenBy(x => x.Source)
+            .ThenBy(x => x.Index)
+            .Select(x => x.Post)
+            .Take(maxPosts)
+            .ToList();
+        return ordered;
+
+        static IEnumerable<(PagePost Post, DateTime Key, int Source, int Index)> Keyed(List<PagePost> list, int source)
+        {
+            var key = DateTime.MaxValue;
+            for (var i = 0; i < list.Count; i++)
+            {
+                key = list[i].CreatedUtc ?? key;
+                yield return (list[i], key, source, i);
+            }
         }
     }
 

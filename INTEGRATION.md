@@ -279,7 +279,7 @@ The rule can be turned off on the server with `Facebook__Messaging__OnlyToCommen
 
 ## 5. Posts: the page's posts and their saved comments
 
-`POST /api/Posts/scan` reads the page's latest posts from its feed, as the page. With `includeComments` it also
+`POST /api/Posts/scan` reads the page's latest posts from its feed and its Reels tab, as the page. With `includeComments` it also
 opens each post and reads its comments, like `POST /api/Comments/scan` for every post: their authors join the
 commenters list. Nothing is posted, so it does not count against the daily cap. It runs in the same queue.
 
@@ -290,7 +290,8 @@ commenters list. Nothing is posted, so it does not count against the daily cap. 
 | Field | Default | Notes |
 |-------|---------|-------|
 | `pageId` | default page | |
-| `maxPosts` | 10 | 1–50. The feed is scrolled until this many posts are read or no more load. |
+| `maxPosts` | 10 | 1–50. The feed and the Reels tab are each scrolled until this many are read or no more load; the newest `maxPosts` of both together are returned, each post once. |
+| `includeReels` | true | Also read the page's Reels tab: reels the feed did not reach are listed, and each reel is tied to its post (see `type`). `false` reads the feed only (faster). |
 | `includeComments` | false | Also read each post's comments. Takes about 20–60 s per post. |
 | `maxCommentsPerPost` | 50 | 1–500. |
 | `includeReplies` | false | Also open collapsed reply threads. |
@@ -305,22 +306,28 @@ Poll `GET /api/Posts/jobs/{jobId}` (statuses as for comments). When `Done`:
       "pfbid": null, "photoId": null, "type": "reel",
       "url": "https://www.facebook.com/reel/1648910123599480/",
       "text": "13 مليون و500 ألف… فرصة تملك ما لازم تمرق عليك!…", "age": "3h",
+      "createdAtUtc": "2026-12-13T17:44:43Z",
       "comments": [ { "commentId": "1712981567196172", "parentCommentId": null,
                       "author": { "userId": "100…", "username": "ab.lwy.alhwrany", "name": "اب لؤي الحوراني" },
                       "text": "شو يعني مليار و300مليون بيطلعو", "byPage": false } ],
       "commentsError": null }
   ],
   "pageUrl": "https://www.facebook.com/profile.php?id=61560667386827",
-  "notes": ["Read 10 posts at …"]
+  "notes": ["Read 8 posts at …", "Read 10 reels at …?sk=reels_tab", "Reels tab: 10 reels, 7 of them in the feed read, 3 added"]
 }
 ```
+
+**How long:** the Reels tab is one more page: a read of 10 posts takes about 20–40 s, of 30 posts about 30–60 s
+(without comments). Poll the job for at least 2 minutes before giving up; `timeoutSeconds` is the limit per page
+load, not for the whole job.
 
 | Post field | Meaning |
 |------------|---------|
 | `postId` | Pass this as `postId` to `/api/Comments/scan` and `/api/Comments/reply`. The post's own numeric ID when known, else its reel/video ID, else its pfbid. |
 | `storyId` | The post's own numeric ID (comment IDs refer to it). |
 | `videoId` | The reel or video ID (`type` `reel` or `video`). |
-| `type` | `reel`, `video`, `photo` or `post`. Logged in, the feed may show a reel as a plain post (`post`, or `video` when it has a player); once a comment scan has opened it, it is listed as `reel` with its `videoId`. |
+| `type` | `reel`, `video`, `photo` or `post`. The feed shows a reel as a plain post with a player; Facebook's data about the posts (sent with the feed and the Reels tab) ties each reel ID to its post ID, so a reel comes back as `reel` with its `videoId`, and with `storyId` = `postId` = its post's own ID. A reel whose post ID was not found is listed with `postId` = its reel ID (comment scans accept it). |
+| `createdAtUtc` | When the post was published, when Facebook's data says (e.g. for every reel of the Reels tab); else `null`. Posts are returned newest first by it. |
 | `text` | As the feed shows it; Facebook cuts long texts (they end with `…`). |
 | `age` | As Facebook shows it (`3h`, `2d`, or a date). It is relative to the time of the scan. |
 | `comments` / `commentsError` | Only with `includeComments`. `commentsError` says why a post's comments could not be read. |
@@ -332,7 +339,7 @@ once, without opening a browser:
 
 | Call | Purpose |
 |------|---------|
-| `GET /api/Posts[?pageId=...]` | The saved posts, in the feed order of the last scan, without comments (`commentCount` says how many are saved). |
+| `GET /api/Posts[?pageId=...]` | The saved posts, in the order of the last scan (newest first), without comments (`commentCount` says how many are saved). |
 | `GET /api/Posts/{postId}[?pageId=...]` | One post with every comment saved for it. `postId` may be any of its IDs (`postId`, `storyId`, `videoId`, `pfbid`, `photoId`) or its URL. `404` if not saved yet. |
 
 Comments are added up across scans: a comment seen once stays saved even if a later scan stops before reaching it.

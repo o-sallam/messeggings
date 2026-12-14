@@ -25,6 +25,9 @@ public class PostView
     /// <summary>As Facebook shows it: "3h", "2d", or a date.</summary>
     public string? Age { get; set; }
 
+    /// <summary>When the post was published, if Facebook's data said (e.g. reels from the Reels tab).</summary>
+    public DateTime? CreatedAtUtc { get; set; }
+
     /// <summary>With includeComments: the comments read (null when not read).</summary>
     public IReadOnlyList<ScannedComment>? Comments { get; set; }
 
@@ -42,6 +45,7 @@ public class PostView
         Url = item.Post.Url,
         Text = item.Post.Text,
         Age = item.Post.Age,
+        CreatedAtUtc = item.Post.CreatedUtc,
         Comments = item.Comments,
         CommentsError = item.CommentsError
     };
@@ -102,6 +106,9 @@ public class StoredPostSummary
     /// <summary>As Facebook showed it at the last posts scan ("3h", "2d", a date).</summary>
     public string? Age { get; set; }
 
+    /// <summary>When the post was published, if Facebook's data said.</summary>
+    public DateTime? CreatedAtUtc { get; set; }
+
     public int? FeedPosition { get; set; }
     public DateTime FirstSeenUtc { get; set; }
     public DateTime LastSeenUtc { get; set; }
@@ -121,6 +128,7 @@ public class StoredPostSummary
         Url = post.Url,
         Text = post.Text,
         Age = post.Age,
+        CreatedAtUtc = post.CreatedUtc,
         FeedPosition = post.FeedPosition,
         FirstSeenUtc = post.FirstSeenUtc,
         LastSeenUtc = post.LastSeenUtc,
