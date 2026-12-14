@@ -54,10 +54,14 @@ try
         });
     });
 
+    // Storage: PostgreSQL when DATABASE_URL is set (required in the Docker image), else files in Facebook:StateDir.
+    builder.Services.AddSingleton<StateStorage>();
+    builder.Services.AddHostedService<StorageInitializer>();
+
     // Automation: one browser profile, shared by sends and API logins.
     builder.Services.AddSingleton<SessionManager>();
-    builder.Services.AddSingleton(sp => new CommenterRegistry(sp.GetRequiredService<SessionManager>().StateDir));
-    builder.Services.AddSingleton(sp => new PostStore(sp.GetRequiredService<SessionManager>().StateDir));
+    builder.Services.AddSingleton(sp => new CommenterRegistry(sp.GetRequiredService<StateStorage>().Documents));
+    builder.Services.AddSingleton(sp => new PostStore(sp.GetRequiredService<StateStorage>().Documents));
     builder.Services.AddSingleton<FacebookAutomation>();
     builder.Services.AddSingleton<LoginService>();
     builder.Services.AddSingleton<JobQueue>();

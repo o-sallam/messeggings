@@ -321,7 +321,7 @@ public class FacebookAutomation
         _logger = logger;
         _pacing = configuration.GetSection("Facebook:Pacing").Get<PacingOptions>() ?? new PacingOptions();
         _messaging = configuration.GetSection("Facebook:Messaging").Get<MessagingOptions>() ?? new MessagingOptions();
-        _pacer = new SendPacer(_pacing, sessionManager.StateDir, logger);
+        _pacer = new SendPacer(_pacing, sessionManager.Storage.Documents, logger);
     }
 
     /// <summary>The page used when a request names none (setting Facebook:DefaultPageId).</summary>
@@ -448,10 +448,19 @@ public class FacebookAutomation
 
             // An author shown only by username (or a /people/ link) gets their numeric ID looked up after the reply,
             // so the reply isn't delayed.
-            var author = await CompleteAuthorAsync(context, comment.Author, comment.ProfilePath, new LookupBudget(1));
-            if (author != comment.Author && !IsPage(author, pageId) && (author.UserId ?? author.Username) is not null)
+            // The reply is posted: nothing after this may fail the job, or a caller would retry and reply twice.
+            var author = comment.Author;
+            try
             {
-                _commenters.Record(pageId, author, storyId, commentId);
+                author = await CompleteAuthorAsync(context, comment.Author, comment.ProfilePath, new LookupBudget(1));
+                if (author != comment.Author && !IsPage(author, pageId) && (author.UserId ?? author.Username) is not null)
+                {
+                    _commenters.Record(pageId, author, storyId, commentId);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError("Replied, but could not record the commenter's ID: {Error}", ex.Message);
             }
 
             return new CommentReplyResult(author, comment.Text);
@@ -827,6 +836,9 @@ public class FacebookAutomation
             finally
             {
                 await context.CloseAsync();
+
+                // With a database, the used login is saved there now and then (never throws).
+                await _sessionManager.PersistProfileAsync(force: false);
             }
         }
         finally
@@ -1428,7 +1440,7 @@ public class FacebookAutomation
     {
         try
         {
-            var name = await Screenshots.SaveAsync(page, _sessionManager.StateDir, kind, note);
+            var name = await _sessionManager.Storage.Screenshots.SaveAsync(page, kind, note);
             _logger.LogInformation("Screenshot {Name} saved ({Url})", name, page.Url);
         }
         catch (Exception ex)

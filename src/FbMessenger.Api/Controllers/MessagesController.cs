@@ -11,12 +11,15 @@ public class MessagesController : ControllerBase
 {
     private readonly JobQueue _queue;
     private readonly FacebookAutomation _automation;
+    private readonly StateStorage _storage;
     private readonly ILogger<MessagesController> _logger;
 
-    public MessagesController(JobQueue queue, FacebookAutomation automation, ILogger<MessagesController> logger)
+    public MessagesController(
+        JobQueue queue, FacebookAutomation automation, StateStorage storage, ILogger<MessagesController> logger)
     {
         _queue = queue;
         _automation = automation;
+        _storage = storage;
         _logger = logger;
     }
 
@@ -77,9 +80,19 @@ public class MessagesController : ControllerBase
             : Ok(MessageJobResponse.From(job));
     }
 
+    /// <summary>
+    /// 200 when the service can work; 503 when its storage cannot be used (PostgreSQL configured or required but not
+    /// reachable, or DATABASE_URL / Facebook__SessionKey missing or invalid). Railway's deploy health check uses this,
+    /// so a new version that cannot reach its database never replaces the running one. Says nothing about the
+    /// Facebook login (see GET /api/session/check).
+    /// </summary>
     [HttpGet("health")]
-    public IActionResult Health()
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public async Task<IActionResult> Health(CancellationToken token)
     {
-        return Ok(new { status = "healthy", timestamp = DateTime.UtcNow });
+        var ok = await _storage.CheckAsync(token);
+        var body = new { status = ok ? "healthy" : "unhealthy", timestamp = DateTime.UtcNow, storage = _storage.Status.ToView() };
+        return ok ? Ok(body) : StatusCode(StatusCodes.Status503ServiceUnavailable, body);
     }
 }

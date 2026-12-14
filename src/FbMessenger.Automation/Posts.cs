@@ -73,20 +73,27 @@ public sealed class StoredPost
 }
 
 /// <summary>
-/// The page's posts and their comments as this service last read them, per page. Saved to posts.json in the state
-/// folder, so they survive restarts and can be read without opening a browser.
+/// The page's posts and their comments as this service last read them, per page. Saved in the state storage (posts.json
+/// in the state folder, or the database), so they survive restarts and can be read without opening a browser.
 /// </summary>
 public sealed class PostStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
-    private readonly string _path;
+    private const string DocumentName = "posts";
+
+    private readonly IDocumentStore _store;
     private readonly object _lock = new();
     private List<StoredPost>? _posts;
 
-    public PostStore(string stateDir)
+    /// <summary>Kept as posts.json in stateDir (no database).</summary>
+    public PostStore(string stateDir) : this(new FileDocumentStore(stateDir))
     {
-        _path = Path.Combine(stateDir, "posts.json");
+    }
+
+    public PostStore(IDocumentStore store)
+    {
+        _store = store;
     }
 
     /// <summary>Saves the posts of one feed read, in feed order. Posts seen before keep their comments.</summary>
@@ -217,15 +224,14 @@ public sealed class PostStore
             return _posts;
         }
 
+        var json = _store.Load(DocumentName);
         try
         {
-            _posts = File.Exists(_path)
-                ? JsonSerializer.Deserialize<List<StoredPost>>(File.ReadAllText(_path)) ?? new()
-                : new();
+            _posts = json is null ? new() : JsonSerializer.Deserialize<List<StoredPost>>(json) ?? new();
         }
         catch (JsonException ex)
         {
-            throw new InvalidOperationException($"{_path} is corrupt; fix or delete it: {ex.Message}", ex);
+            throw new InvalidOperationException($"The saved posts are corrupt; fix or delete them: {ex.Message}", ex);
         }
 
         return _posts;
@@ -233,10 +239,7 @@ public sealed class PostStore
 
     private void Save(List<StoredPost> all)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-        var temp = _path + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(all, JsonOptions));
-        File.Move(temp, _path, overwrite: true);
+        _store.Save(DocumentName, JsonSerializer.Serialize(all, JsonOptions));
     }
 
     private static StoredPost Copy(StoredPost p) => new()
@@ -258,76 +261,3 @@ public sealed class PostStore
         Comments = p.Comments.ToList()
     };
 }
-
-/// <summary>
-/// Screenshots of what the browser showed when something failed or a scan found nothing, so a problem on the server
-/// can be seen. Kept in the state folder's "screenshots" directory; only the newest are kept.
-/// </summary>
-public static class Screenshots
-{
-    private const int Keep = 30;
-
-    public static string Dir(string stateDir) => Path.Combine(stateDir, "screenshots");
-
-    public static async Task<string?> SaveAsync(Microsoft.Playwright.IPage page, string stateDir, string kind, string? note = null)
-    {
-        var dir = Dir(stateDir);
-        Directory.CreateDirectory(dir);
-        var name = $"{DateTime.UtcNow:yyyyMMdd-HHmmss}-{kind}";
-        await page.ScreenshotAsync(new() { Path = Path.Combine(dir, name + ".png") });
-        var info = new ScreenshotInfo(name, kind, DateTime.UtcNow, SafeUrl(page.Url), note);
-        await File.WriteAllTextAsync(Path.Combine(dir, name + ".json"), JsonSerializer.Serialize(info));
-
-        foreach (var old in Directory.GetFiles(dir, "*.png").OrderByDescending(f => f, StringComparer.Ordinal).Skip(Keep))
-        {
-            File.Delete(old);
-            File.Delete(Path.ChangeExtension(old, ".json"));
-        }
-
-        return name;
-    }
-
-    /// <summary>Saved screenshots, newest first.</summary>
-    public static IReadOnlyList<ScreenshotInfo> List(string stateDir)
-    {
-        var dir = Dir(stateDir);
-        if (!Directory.Exists(dir))
-        {
-            return Array.Empty<ScreenshotInfo>();
-        }
-
-        return Directory.GetFiles(dir, "*.json")
-            .OrderByDescending(f => f, StringComparer.Ordinal)
-            .Select(f =>
-            {
-                try
-                {
-                    return JsonSerializer.Deserialize<ScreenshotInfo>(File.ReadAllText(f));
-                }
-                catch (JsonException)
-                {
-                    return null;
-                }
-            })
-            .Where(i => i is not null && File.Exists(Path.Combine(dir, i.Name + ".png")))
-            .Select(i => i!)
-            .ToList();
-    }
-
-    /// <summary>The PNG file of a listed screenshot; null for an unknown name.</summary>
-    public static string? PathOf(string stateDir, string name)
-    {
-        if (!System.Text.RegularExpressions.Regex.IsMatch(name, @"^\d{8}-\d{6}-[a-z-]+$"))
-        {
-            return null;
-        }
-
-        var path = Path.Combine(Dir(stateDir), name + ".png");
-        return File.Exists(path) ? path : null;
-    }
-
-    private static string SafeUrl(string url) =>
-        Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.AbsoluteUri : url;
-}
-
-public sealed record ScreenshotInfo(string Name, string Kind, DateTime TakenAtUtc, string Url, string? Note);

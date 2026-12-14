@@ -13,10 +13,24 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.3.1";
+    public const string Version = "1.4.0";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.4.0",
+            date = "2026-12-14",
+            changes = new[]
+            {
+                "Storage in PostgreSQL (e.g. Supabase Session Pooler) when DATABASE_URL is set: commenters, posts and their comments, the daily send count, screenshots and the Facebook login survive redeploys. Tables are created in schema fbm on startup; nothing is dropped.",
+                "The Facebook login (browser profile) is saved to the database encrypted with Facebook__SessionKey (AES-256-GCM) after a login, after jobs (at most every 10 minutes) and on shutdown, and restored on startup in a new container. The previous copy is kept.",
+                "GET /api/Messages/health returns 503 with the reason when the storage cannot be used (database unreachable, DATABASE_URL or Facebook__SessionKey missing or invalid); the Docker image requires the database and never falls back to files.",
+                "GET /api/info shows the storage status (mode, database host, pooler, whether a login is stored, restored and verified). No secrets are shown.",
+                "DELETE /api/session also deletes the stored login.",
+                "A reply or message that was sent is never reported as failed because the database could not be written afterwards."
+            }
+        },
         new
         {
             version = "1.3.1",
@@ -95,11 +109,13 @@ public class InfoController : ControllerBase
 
     private readonly IApiDescriptionGroupCollectionProvider _apiExplorer;
     private readonly IConfiguration _configuration;
+    private readonly StateStorage _storage;
 
-    public InfoController(IApiDescriptionGroupCollectionProvider apiExplorer, IConfiguration configuration)
+    public InfoController(IApiDescriptionGroupCollectionProvider apiExplorer, IConfiguration configuration, StateStorage storage)
     {
         _apiExplorer = apiExplorer;
         _configuration = configuration;
+        _storage = storage;
     }
 
     [HttpGet]
@@ -123,6 +139,7 @@ public class InfoController : ControllerBase
             version = Version,
             commit = Environment.GetEnvironmentVariable("RAILWAY_GIT_COMMIT_SHA") is { Length: >= 7 } sha ? sha[..7] : null,
             startedAtUtc = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime(),
+            storage = _storage.Status.ToView(),
             rules = new
             {
                 defaultPageId = _configuration["Facebook:DefaultPageId"],

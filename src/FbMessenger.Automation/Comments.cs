@@ -224,20 +224,27 @@ public sealed class Commenter
 }
 
 /// <summary>
-/// People this service has seen commenting on a page's posts, per page. Saved to commenters.json in the state
-/// folder, so it survives restarts. Only the automation adds to it, from comments it read itself.
+/// People this service has seen commenting on a page's posts, per page. Saved in the state storage (commenters.json
+/// in the state folder, or the database), so it survives restarts. Only the automation adds to it, from comments it read itself.
 /// </summary>
 public sealed class CommenterRegistry
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
-    private readonly string _path;
+    private const string DocumentName = "commenters";
+
+    private readonly IDocumentStore _store;
     private readonly object _lock = new();
     private List<Commenter>? _commenters;
 
-    public CommenterRegistry(string stateDir)
+    /// <summary>Kept as commenters.json in stateDir (no database).</summary>
+    public CommenterRegistry(string stateDir) : this(new FileDocumentStore(stateDir))
     {
-        _path = Path.Combine(stateDir, "commenters.json");
+    }
+
+    public CommenterRegistry(IDocumentStore store)
+    {
+        _store = store;
     }
 
     public Commenter Record(string pageId, CommentAuthor author, string postId, string commentId)
@@ -326,16 +333,15 @@ public sealed class CommenterRegistry
             return _commenters;
         }
 
+        var json = _store.Load(DocumentName);
         try
         {
-            _commenters = File.Exists(_path)
-                ? JsonSerializer.Deserialize<List<Commenter>>(File.ReadAllText(_path)) ?? new()
-                : new();
+            _commenters = json is null ? new() : JsonSerializer.Deserialize<List<Commenter>>(json) ?? new();
         }
         catch (JsonException ex)
         {
             // Refuse to start over silently: that would drop everyone and then overwrite the file.
-            throw new InvalidOperationException($"{_path} is corrupt; fix or delete it: {ex.Message}", ex);
+            throw new InvalidOperationException($"The saved commenters are corrupt; fix or delete them: {ex.Message}", ex);
         }
 
         return _commenters;
@@ -343,10 +349,7 @@ public sealed class CommenterRegistry
 
     private void Save(List<Commenter> all)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-        var temp = _path + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(all, JsonOptions));
-        File.Move(temp, _path, overwrite: true);
+        _store.Save(DocumentName, JsonSerializer.Serialize(all, JsonOptions));
     }
 
     private static Commenter Copy(Commenter c) => new()

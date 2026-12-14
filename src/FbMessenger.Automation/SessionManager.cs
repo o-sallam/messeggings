@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Playwright;
 
 namespace FbMessenger.Automation;
@@ -14,6 +15,8 @@ public class NotLoggedInException : Exception
 /// Owns the Facebook browser profile. Cookies live in a persistent Chromium profile directory.
 /// Unlike a storageState JSON file, the profile also keeps IndexedDB (needed by Messenger E2EE chats),
 /// so the login is only needed once: later runs reuse the profile headlessly.
+/// With PostgreSQL storage the folder is a working copy: it is restored from the database on startup and saved
+/// back (encrypted) after a login and after browser jobs, so a redeploy keeps the login.
 /// </summary>
 public class SessionManager
 {
@@ -29,15 +32,22 @@ public class SessionManager
     private readonly bool _headless;
     private readonly bool _windowLoginAllowed;
     private readonly TimeSpan _loginTimeout;
-    private readonly ILogger<SessionManager> _logger;
+    // A used session is saved to the database at most this often (and always after a login and at shutdown).
+    private static readonly TimeSpan ProfileSaveInterval = TimeSpan.FromMinutes(10);
 
-    public SessionManager(IConfiguration configuration, ILogger<SessionManager> logger)
+    private readonly ILogger<SessionManager> _logger;
+    private DateTime _lastProfileSaveUtc = DateTime.MinValue;
+    private bool _profileUsed;
+    private string? _account;
+
+    public SessionManager(IConfiguration configuration, ILogger<SessionManager> logger, StateStorage? storage = null)
     {
         _logger = logger;
+        Storage = storage ?? new StateStorage(configuration, NullLogger<StateStorage>.Instance);
         _headless = configuration.GetValue("Facebook:Headless", true);
         _loginTimeout = TimeSpan.FromSeconds(configuration.GetValue("Facebook:LoginTimeoutSeconds", 180));
 
-        StateDir = Path.GetFullPath(configuration["Facebook:StateDir"] ?? "state");
+        StateDir = Storage.StateDir;
         UserDataDir = Path.GetFullPath(configuration["Facebook:UserDataDir"] ?? Path.Combine(StateDir, "chrome-profile"));
 
         // Auto: open a login window only when there is a display (a desktop). Api: never (servers, Docker).
@@ -50,8 +60,11 @@ public class SessionManager
             StateDir, UserDataDir, _windowLoginAllowed);
     }
 
-    /// <summary>Folder for the profile, the daily send count and error screenshots.</summary>
+    /// <summary>Folder for the profile and, without a database, the saved lists and screenshots.</summary>
     public string StateDir { get; }
+
+    /// <summary>Where the lists, screenshots and (with a database) the login are kept.</summary>
+    public StateStorage Storage { get; }
 
     public string UserDataDir { get; }
 
@@ -74,6 +87,7 @@ public class SessionManager
             if (await IsLoggedInAsync(context))
             {
                 _logger.LogInformation("✅ Saved Facebook session is valid");
+                await MarkSessionUsedAsync(context);
                 return context;
             }
 
@@ -96,6 +110,7 @@ public class SessionManager
 
             await WaitForManualLoginAsync(context);
             _logger.LogInformation("✅ Login detected. Session saved to {Dir}", UserDataDir);
+            await MarkSessionUsedAsync(context);
             return context;
         }
         catch
@@ -115,6 +130,11 @@ public class SessionManager
         try
         {
             var loggedIn = await IsLoggedInAsync(context);
+            if (loggedIn)
+            {
+                await MarkSessionUsedAsync(context);
+            }
+
             var cookies = await context.CookiesAsync(new[] { FacebookHome });
             return (loggedIn, cookies.FirstOrDefault(c => c.Name == "i_user")?.Value);
         }
@@ -124,9 +144,19 @@ public class SessionManager
         }
     }
 
-    /// <summary>Deletes the saved profile, which logs the account out. The caller must hold <see cref="ProfileGate"/>.</summary>
-    public void DeleteProfile()
+    /// <summary>
+    /// Deletes the saved profile (and its database copy), which logs the account out.
+    /// The caller must hold <see cref="ProfileGate"/>.
+    /// </summary>
+    public async Task DeleteProfileAsync()
     {
+        if (Storage.Profiles is { } vault)
+        {
+            await vault.DeleteAsync();
+        }
+
+        _profileUsed = false;
+        _account = null;
         if (Directory.Exists(UserDataDir))
         {
             Directory.Delete(UserDataDir, recursive: true);
@@ -134,11 +164,117 @@ public class SessionManager
         }
     }
 
+    /// <summary>
+    /// Records that the profile holds a working Facebook login (checked by the caller), so it is saved to the
+    /// database. The first time after a restore, this confirms the restored login works.
+    /// </summary>
+    public async Task MarkSessionUsedAsync(IBrowserContext context)
+    {
+        var cookies = await context.CookiesAsync(new[] { FacebookHome });
+        _account = cookies.FirstOrDefault(c => c.Name == "c_user")?.Value ?? _account;
+        _profileUsed = true;
+
+        var status = Storage.Status;
+        if (status.ProfileRestoredAtUtc is not null && status.ProfileVerifiedAtUtc is null)
+        {
+            status.ProfileVerifiedAtUtc = DateTime.UtcNow;
+            _logger.LogInformation("✅ The Facebook login restored from the database works");
+        }
+    }
+
+    /// <summary>
+    /// Saves the profile to the database when it was used with a working login since the last save, and force is
+    /// set or the last save is older than 10 minutes. The caller must hold <see cref="ProfileGate"/> with the
+    /// browser closed. Never throws: a failed save is logged and shown in the storage status.
+    /// </summary>
+    public async Task PersistProfileAsync(bool force)
+    {
+        if (Storage.Profiles is not { } vault || !Storage.Status.Ready || !_profileUsed)
+        {
+            return;
+        }
+
+        if (!force && DateTime.UtcNow - _lastProfileSaveUtc < ProfileSaveInterval)
+        {
+            return;
+        }
+
+        try
+        {
+            await vault.SaveAsync(UserDataDir, _account);
+            _lastProfileSaveUtc = DateTime.UtcNow;
+            _profileUsed = false;
+        }
+        catch (Exception ex)
+        {
+            Storage.Status.ProfileError = $"The login could not be saved to the database: {ex.Message}";
+            _logger.LogError("Could not save the Facebook browser profile to the database: {Error}", ex.Message);
+        }
+    }
+
+    /// <summary>Takes <see cref="ProfileGate"/> (waiting up to wait) and saves the used profile now.</summary>
+    public async Task PersistProfileNowAsync(TimeSpan wait)
+    {
+        if (Storage.Profiles is null || !_profileUsed)
+        {
+            return;
+        }
+
+        if (!await ProfileGate.WaitAsync(wait))
+        {
+            _logger.LogWarning("The browser profile is busy; it will be saved after the next job");
+            return;
+        }
+
+        try
+        {
+            await PersistProfileAsync(force: true);
+        }
+        finally
+        {
+            ProfileGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// On startup with a database: brings back the saved login when this machine has no profile yet (a new
+    /// container). A local profile that exists is kept as it is. The caller must hold <see cref="ProfileGate"/>.
+    /// </summary>
+    public async Task RestoreProfileAsync(CancellationToken token)
+    {
+        if (Storage.Profiles is not { } vault)
+        {
+            return;
+        }
+
+        await vault.RefreshStatusAsync(token);
+        if (!Storage.Status.ProfileStored)
+        {
+            _logger.LogInformation("No Facebook login is stored in the database yet; log in with POST /api/session/login");
+            return;
+        }
+
+        await vault.RestoreAsync(UserDataDir, token);
+    }
+
     internal async Task<IBrowserContext> LaunchAsync(IPlaywright playwright, bool headless)
     {
         Directory.CreateDirectory(UserDataDir);
         RemoveStaleProfileLocks();
         _logger.LogInformation("Launching Chromium (headless: {Headless}), profile: {Dir}", headless, UserDataDir);
+
+        var args = new List<string>
+        {
+            "--disable-blink-features=AutomationControlled",
+            // Docker gives /dev/shm only 64 MB by default, which crashes Chromium tabs.
+            "--disable-dev-shm-usage"
+        };
+        if (Storage.Profiles is not null)
+        {
+            // The profile moves between containers through the database: keep its cookies encrypted with Chromium's
+            // built-in key, not a desktop keyring that only one machine has.
+            args.Add("--password-store=basic");
+        }
 
         return await playwright.Chromium.LaunchPersistentContextAsync(UserDataDir, new()
         {
@@ -149,12 +285,7 @@ public class SessionManager
             // Chromium still puts "HeadlessChrome" in its default UA. Replace it with a normal Chrome UA
             // whose major version matches the bundled Chromium (160).
             UserAgent = UserAgent,
-            Args = new[]
-            {
-                "--disable-blink-features=AutomationControlled",
-                // Docker gives /dev/shm only 64 MB by default, which crashes Chromium tabs.
-                "--disable-dev-shm-usage"
-            },
+            Args = args,
             ViewportSize = new ViewportSize { Width = 1280, Height = 800 },
             Locale = "ar-EG",
             TimezoneId = "Africa/Cairo"

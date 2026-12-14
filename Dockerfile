@@ -1,6 +1,10 @@
 # Facebook Messenger API with headless Chromium (Playwright).
-# Persistent data (browser profile = Facebook login, daily send count, error screenshots) lives in /data:
-# mount a volume there, or every redeploy logs you out.
+# Persistent data (the Facebook login, commenters, posts, daily send count, screenshots) lives in PostgreSQL
+# (e.g. Supabase, Session Pooler port 5432), schema "fbm", created on startup. Set two variables:
+#   DATABASE_URL            postgresql://user:password@host:5432/postgres
+#   Facebook__SessionKey    32 random bytes in base64 (openssl rand -base64 32): encrypts the login in the database
+# Without them the service reports 503 on /api/Messages/health (Storage__RequireDatabase) and never falls back to
+# files. /data only holds the browser's working copy of the profile.
 
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
@@ -16,6 +20,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     ASPNETCORE_ENVIRONMENT=Production \
     ASPNETCORE_HTTP_PORTS=8080 \
     Facebook__StateDir=/data \
+    Storage__RequireDatabase=true \
     Facebook__LoginMode=Api \
     Facebook__Headless=true
 WORKDIR /app

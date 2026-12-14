@@ -6,15 +6,30 @@ On a server there is no screen, so the Facebook login runs through the API (see 
 ## 1. Create the service
 
 1. Push the repo to GitHub and create a Railway project from it. Railway reads `railway.json` and builds the `Dockerfile`.
-2. **Add a Volume mounted at `/data`.** It holds the browser profile (your Facebook login), the daily send count,
-   the commenters list, the saved posts and comments, and the diagnostic screenshots. Without it, every redeploy
-   logs you out.
+2. **Give it a PostgreSQL database** (e.g. Supabase) and set two variables. Everything that must survive a
+   redeploy lives there, in schema `fbm`: the Facebook login (the browser profile, encrypted), the daily send count,
+   the commenters list, the saved posts and comments, and the diagnostic screenshots. No volume is needed.
+   - **`DATABASE_URL`**: the connection string as Supabase shows it under *Connect* → **Session pooler** (port
+     `5432`), e.g. `postgresql://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres`.
+     The Session pooler works over IPv4 (Supabase's direct connection is IPv6 only). Characters such as `@ : / #`
+     in the password may stay as they are or be URL-encoded. The connection is encrypted (`sslmode=require` unless
+     the URL says otherwise).
+   - **`Facebook__SessionKey`**: 32 random bytes in base64, from `openssl rand -base64 32`. It encrypts the login
+     in the database, so the database alone does not give access to the Facebook account. Keep it: with another
+     key, the stored login cannot be read and you log in again.
+
+   The image requires both (`Storage__RequireDatabase=true`). If one is missing or the database cannot be reached,
+   `/api/Messages/health` returns `503` with the reason, Railway's health check fails, and **the running version
+   stays live**: the service never falls back to local files. The tables are created on the first start
+   (`CREATE ... IF NOT EXISTS`; nothing is ever dropped). `GET /api/info` shows the storage status under `storage`.
 3. **Set the variable `Api__Key`** to a long random string (for example `openssl rand -hex 32`).
-   The app refuses to start without it. Every `/api` call except `/api/Messages/health` needs the header `X-Api-Key`.
+   The app refuses to start without it. Every `/api` call except `/api/Messages/health` and `/api/info` needs the
+   header `X-Api-Key`.
 4. Keep the service at **one replica**: only one browser can use the profile at a time.
 5. Generate a public domain. Swagger is at `https://<your-domain>/swagger` (use its **Authorize** button for the key).
 
-Everything else is set in the image: `Facebook__StateDir=/data`, `Facebook__LoginMode=Api`, headless, and port `$PORT`.
+Everything else is set in the image: `Facebook__StateDir=/data` (the browser's working copy only),
+`Storage__RequireDatabase=true`, `Facebook__LoginMode=Api`, headless, and port `$PORT`.
 Pacing settings can be overridden the same way, e.g. `Facebook__Pacing__MaxSendsPerDay=20`.
 The default page (used when a request has no `pageId`) is `61560667386827`; change it with `Facebook__DefaultPageId`.
 
@@ -35,7 +50,7 @@ The answer has a `state`. Repeat `GET /api/session` until it is `LoggedIn`:
 | `CodeRequired` | `POST /api/session/code` with `{"code":"123456"}` (SMS, authenticator app or email code). |
 | `ActionRequired` | Look at `GET /api/session/screenshot`, then `POST /api/session/click` with `{"text":"<button name>"}` using a name from `buttons` (e.g. "Try another way", "Trust this device"). |
 | `ChallengeRequired` | A CAPTCHA ("prove you're human"). You solve it; the API only clicks. See below. |
-| `LoggedIn` | Done. The session is saved in the volume. |
+| `LoggedIn` | Done. The login is saved (encrypted) in the database and restored after a redeploy. |
 | `Failed` / `TimedOut` / `Cancelled` | Start again with `POST /api/session/login`. |
 
 ```bash
@@ -102,8 +117,25 @@ curl -s $API/api/Diagnostics/screenshots/latest -H "X-Api-Key: $KEY" -o latest.p
 
 ```bash
 docker build -t fbmessenger-api .
-docker run -p 8080:8080 -e Api__Key=dev-key -v fbm-data:/data fbmessenger-api
+docker run -p 8080:8080 -e Api__Key=dev-key \
+  -e DATABASE_URL='postgresql://postgres:pw@host.docker.internal:5432/postgres?sslmode=disable' \
+  -e Facebook__SessionKey="$(openssl rand -base64 32)" fbmessenger-api
 ```
+
+Outside Docker (`dotnet run`), without `DATABASE_URL` the service keeps everything as files in `Facebook:StateDir`.
+
+## How the login is kept
+
+Chromium needs a profile folder, so the service still uses one (`/data/chrome-profile`). With a database:
+
+- **On startup**, if that folder has no profile (a new container), the saved copy is restored from
+  `fbm.browser_profile`. A folder that already holds a profile is kept as it is.
+- **After a login**, and **after browser jobs** (at most every 10 minutes) and **on shutdown**, the folder is saved
+  back: a tar.gz without caches, encrypted with AES-256-GCM. The copy it replaces is kept as `previous`; if the
+  newest copy cannot be read, the previous one is restored.
+- `storage.facebookProfile` in `GET /api/info` shows when it was saved, restored, and confirmed logged in
+  (`verifiedAtUtc`, set by the first job after a restore).
+- `DELETE /api/session` (logout) deletes the folder and both stored copies.
 
 ## Known risks
 

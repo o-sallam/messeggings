@@ -674,7 +674,11 @@ public sealed class LoginService : IAsyncDisposable
                 if (_status.State == LoginState.LoggedIn)
                 {
                     _logger.LogInformation("✅ API login finished; session saved to {Dir}", _session.UserDataDir);
+                    await _session.MarkSessionUsedAsync(_context);
                     await CloseAsync(_status); // closing the browser flushes the cookies to the profile
+
+                    // With a database, keep the new login there too, so a restart does not lose it.
+                    await _session.PersistProfileNowAsync(TimeSpan.FromSeconds(30));
                     return;
                 }
             }
@@ -839,7 +843,7 @@ public sealed class LoginService : IAsyncDisposable
 
         try
         {
-            await Screenshots.SaveAsync(_page, _session.StateDir, kind, note);
+            await _session.Storage.Screenshots.SaveAsync(_page, kind, note);
         }
         catch (Exception ex)
         {

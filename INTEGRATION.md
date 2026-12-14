@@ -119,7 +119,9 @@ Returns the same shape as above, with `status` = `Queued`, `Sending`, `Sent` or 
 
 ### Health
 
-`GET /api/Messages/health` (no key) returns `200 { "status": "healthy", ... }`.
+`GET /api/Messages/health` (no key) returns `200 { "status": "healthy", ... }`, or `503 { "status": "unhealthy",
+"storage": {...} }` when the server's storage (PostgreSQL) cannot be used; `storage.error` says why. It says nothing
+about the Facebook login: use `GET /api/session/check` for that.
 
 ### Version and changes
 
@@ -268,7 +270,7 @@ so prefer `userId`; when it is `null`, a reply to that person's comment fills it
   "firstSeenUtc": "2026-12-13T12:02:41Z", "lastSeenUtc": "2026-12-13T12:02:41Z" }
 ```
 
-The list is saved on the server's volume (`commenters.json` in the state folder) and survives restarts. It can
+The list is saved in the server's database and survives restarts and redeploys. It can
 only grow from comments the API read itself; there is no endpoint to add someone by hand.
 
 The rule can be turned off on the server with `Facebook__Messaging__OnlyToCommenters=false` (not recommended).
@@ -325,8 +327,8 @@ Poll `GET /api/Posts/jobs/{jobId}` (statuses as for comments). When `Done`:
 
 ### Saved posts and comments
 
-Every posts scan and comment scan is saved on the server's volume (`posts.json`), so it survives restarts and can
-be read at once, without opening a browser:
+Every posts scan and comment scan is saved in the server's database, so it survives restarts and can be read at
+once, without opening a browser:
 
 | Call | Purpose |
 |------|---------|
@@ -584,8 +586,8 @@ async function waitForJob(jobId, maxWaitMs = 30 * 60 * 1000) {
 
 - **One message at a time.** All sends share one Facebook session and one browser, so throughput is low
   (roughly 15–40 per hour at default pacing, and at most the daily cap). This is not built for bulk messaging.
-- **Jobs live in memory.** A server restart loses queued and finished jobs (the daily count and the
-  commenters list are kept).
+- **Jobs live in memory.** A server restart loses queued and finished jobs (the daily count, the commenters list,
+  the saved posts, the screenshots and the Facebook login are kept in the database).
 - **Comments are read from Facebook's web page.** Finding comments, their authors and the Reply button depends on
   Facebook's page layout, which changes without notice. When that happens, comment jobs fail with the errors in
   section 6 and need a code update.

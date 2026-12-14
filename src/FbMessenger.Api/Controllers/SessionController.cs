@@ -130,7 +130,10 @@ public class SessionController : ControllerBase
     [HttpPost("cancel")]
     public async Task<ActionResult<LoginStatus>> Cancel() => Ok(await _login.CancelAsync());
 
-    /// <summary>Logs out by deleting the saved browser profile. Use it to switch to another Facebook account.</summary>
+    /// <summary>
+    /// Logs out by deleting the saved browser profile (and, with PostgreSQL storage, its copy in the database).
+    /// Use it to switch to another Facebook account.
+    /// </summary>
     [HttpDelete]
     public async Task<IActionResult> Logout()
     {
@@ -143,8 +146,13 @@ public class SessionController : ControllerBase
 
         try
         {
-            _session.DeleteProfile();
+            await _session.DeleteProfileAsync();
             return Ok(new { loggedOut = true });
+        }
+        catch (Exception ex) when (ex is Npgsql.NpgsqlException or InvalidOperationException)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable,
+                new { error = $"The stored login could not be deleted, so nothing was logged out: {ex.Message}" });
         }
         finally
         {
