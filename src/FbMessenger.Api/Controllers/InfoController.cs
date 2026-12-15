@@ -13,10 +13,22 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.6.0";
+    public const string Version = "1.6.1";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.6.1",
+            date = "2026-12-15",
+            changes = new[]
+            {
+                "Private reply: a comment that already got one and shows \"See response\" (Arabic \"عرض الرد\") now fails with already_replied, not not_allowed.",
+                "Private reply: no hover or scroll on the comment before clicking. Send message is found in the comment's own action row (its visible copy, never a reply or another comment nested in it) and clicked directly. Before, a hidden copy of the comment could stall the job 30 s, and a reply nested in the comment could have its link picked.",
+                "not_allowed now lists the actions the comment's row did show.",
+                "Every private reply step is logged with its duration, and a failure's errorMessage ends with the step and the time spent: [failed at step: ..., after Ns in that step; job Ns: gap wait Ns, browser Ns]."
+            }
+        },
         new
         {
             version = "1.6.0",

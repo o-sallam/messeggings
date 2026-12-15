@@ -25,10 +25,45 @@ public class FacebookAutomation
         new(@"^\s*(send message|send a message|message|إرسال رسالة|ارسال رسالة|أرسل رسالة|إرسال رسالة خاصة|مراسلة)\s*$",
             RegexOptions.IgnoreCase);
 
-    // What a comment's action row shows instead of "Send message" once a private reply was sent.
+    // What a comment's action row shows instead of "Send message" once a private reply was sent ("See response").
     private static readonly Regex PrivateReplySentControlName =
-        new(@"^\s*(view message|message sent|sent|عرض الرسالة|تم الإرسال|تم إرسال الرسالة|تم إرسال رسالة)\s*$",
+        new(@"^\s*(see response|view response|see reply|view message|message sent|sent|عرض الرد|عرض الرسالة|تم الإرسال|تم إرسال الرسالة|تم إرسال رسالة)\s*$",
             RegexOptions.IgnoreCase);
+
+    // Finds the private reply action in one comment's own action row and marks it with data-fbm-action. Only visible
+    // copies of the comment count (Facebook can keep hidden copies), and only controls whose nearest comment is this
+    // one (not a reply or another comment nested inside it). Returns the kind found: replied ("See response" and the
+    // like; wins over "Send message"), send, disabled (a greyed-out "Send message"), or none; plus the row's control
+    // names, for the logs.
+    private const string FindCommentActionScript = @"([id, sendPattern, repliedPattern]) => {
+      const sendRx = new RegExp(sendPattern, 'i'), repliedRx = new RegExp(repliedPattern, 'i');
+      const visible = el => {
+        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && !el.closest('[aria-hidden=""true""]');
+      };
+      document.querySelectorAll('[data-fbm-action]').forEach(e => e.removeAttribute('data-fbm-action'));
+      const boxes = [...document.querySelectorAll('[data-fbm-comment]')].filter(b => b.getAttribute('data-fbm-comment') === id);
+      const shown = boxes.filter(visible);
+      const names = [];
+      let send = null, replied = null;
+      for (const box of shown) {
+        for (const el of box.querySelectorAll('a, button, [role=button], [role=link]')) {
+          if (el.closest('[data-fbm-comment]') !== box || !visible(el)) continue;
+          const name = (el.getAttribute('aria-label') || el.innerText || '').trim().replace(/\s+/g, ' ');
+          if (!name || name.length > 40) continue;
+          names.push(name);
+          if (!replied && repliedRx.test(name)) replied = { el, name };
+          if (!send && sendRx.test(name)) send = { el, name };
+        }
+        if (send || replied) break;
+      }
+      const found = replied || send;
+      let kind = 'none';
+      if (replied) kind = 'replied';
+      else if (send) kind = send.el.getAttribute('aria-disabled') === 'true' || send.el.hasAttribute('disabled') ? 'disabled' : 'send';
+      if (found) found.el.setAttribute('data-fbm-action', kind);
+      return { kind, name: found ? found.name : null, copies: boxes.length, shown: shown.length, names: names.join(', ') };
+    }";
 
     // The private reply dialog: "Send a private reply to {name}'s comment in Messenger".
     private static readonly Regex PrivateReplyDialogText =
@@ -442,23 +477,42 @@ public class FacebookAutomation
             commentId, postId, pageId);
 
         _pacer.EnsureDailyQuota();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
         await _pacer.WaitForGapAsync();
+        var gapSec = watch.Elapsed.TotalSeconds;
 
         await WithBrowserAsync(pageId, async (context, page) =>
         {
+            // Every step is logged with the time since the job started, so a slow or failed send shows where.
+            var browserSec = watch.Elapsed.TotalSeconds - gapSec;
+            _logger.LogInformation(
+                "Private reply to comment {CommentId}: browser ready as page {PageId} after {Browser:0.0}s (waited {Gap:0.0}s for the send gap)",
+                commentId, pageId, browserSec, gapSec);
             var step = "open the post";
+            var stepAt = watch.Elapsed.TotalSeconds;
+            void Step(string name)
+            {
+                _logger.LogInformation("Private reply to comment {CommentId}: '{Done}' took {Seconds:0.0}s; now '{Step}' (+{Total:0.0}s)",
+                    commentId, step, watch.Elapsed.TotalSeconds - stepAt, name, watch.Elapsed.TotalSeconds);
+                step = name;
+                stepAt = watch.Elapsed.TotalSeconds;
+            }
+
+            _logger.LogInformation("Private reply to comment {CommentId}: '{Step}' (+{Total:0.0}s)", commentId, step, watch.Elapsed.TotalSeconds);
             try
             {
-                await PrivateReplyStepsAsync(context, page, pageId, recipientId, postId, commentId, message, timeoutSec,
-                    name => step = name);
+                await PrivateReplyStepsAsync(context, page, pageId, recipientId, postId, commentId, message, timeoutSec, Step);
             }
             catch (Exception ex) when (ex is InvalidOperationException or TimeoutException or PlaywrightException)
             {
-                _logger.LogWarning("Private reply to comment {CommentId} failed at step '{Step}': {Error}",
-                    commentId, step, ex.Message);
-                throw new InvalidOperationException($"{ex.Message.Split('\n')[0]} [failed at step: {step}]", ex);
+                var timing = $"after {watch.Elapsed.TotalSeconds - stepAt:0}s in that step; job {watch.Elapsed.TotalSeconds:0}s: " +
+                             $"gap wait {gapSec:0}s, browser {browserSec:0}s";
+                _logger.LogWarning("Private reply to comment {CommentId} failed at step '{Step}' ({Timing}): {Error}",
+                    commentId, step, timing, ex.Message);
+                throw new InvalidOperationException($"{ex.Message.Split('\n')[0]} [failed at step: {step}, {timing}]", ex);
             }
 
+            _logger.LogInformation("Private reply to comment {CommentId}: done in {Total:0.0}s", commentId, watch.Elapsed.TotalSeconds);
             return true;
         });
     }
@@ -469,6 +523,7 @@ public class FacebookAutomation
     {
         var notes = new List<string>();
         await OpenCommentsAsync(page, pageId, postId, commentId, timeoutSec, notes);
+        _logger.LogInformation("Private reply to comment {CommentId}: opened the post: {Notes}", commentId, string.Join(" | ", notes));
 
         step("find the comment");
         RawComment comment;
@@ -491,6 +546,10 @@ public class FacebookAutomation
         var author = comment.Author;
         if (!IsRecipient(pageId, recipientId, author))
         {
+            // Only when the comment shows neither the recipient's ID nor a username known for them: one profile look-up.
+            _logger.LogInformation(
+                "Private reply to comment {CommentId}: author {Author} not matched to {Recipient} yet; looking up their ID",
+                commentId, author.UserId ?? author.Username ?? comment.ProfilePath, recipientId);
             author = await CompleteAuthorAsync(context, author, comment.ProfilePath, new LookupBudget(1));
         }
 
@@ -502,41 +561,31 @@ public class FacebookAutomation
         }
 
         step("find the comment's Send message link");
-        var container = page.Locator($"[data-fbm-comment='{commentId}']").First;
-        await container.ScrollIntoViewIfNeededAsync();
-        await container.HoverAsync(new() { Timeout = 5000 });
-        await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
-
-        // Only inside this comment: another commenter's link is never clicked.
-        var control = container.GetByRole(AriaRole.Link, new() { NameRegex = SendMessageControlName })
-            .Or(container.GetByRole(AriaRole.Button, new() { NameRegex = SendMessageControlName }))
-            .First;
-        try
+        // No hover and no scrolling of the comment first: the link is found in the comment's own action row and
+        // clicked directly (the click scrolls it into view).
+        var action = await FindCommentActionAsync(page, commentId);
+        _logger.LogInformation(
+            "Private reply to comment {CommentId}: action row [{Names}] -> {Kind} ({Shown} of {Copies} copies of the comment shown)",
+            commentId, action.Names, action.Kind, action.Shown, action.Copies);
+        switch (action.Kind)
         {
-            await control.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 6000 });
-        }
-        catch (TimeoutException)
-        {
-            var sentControl = container.GetByRole(AriaRole.Link, new() { NameRegex = PrivateReplySentControlName })
-                .Or(container.GetByRole(AriaRole.Button, new() { NameRegex = PrivateReplySentControlName }));
-            if (await sentControl.CountAsync() > 0)
-            {
-                throw AlreadyReplied(pageId, postId, commentId, "the comment shows its private reply as sent");
-            }
-
-            throw new InvalidOperationException(
-                $"not_allowed: there is no 'Send message' link under comment {commentId} (the comment may be too old, " +
-                "or the person does not accept messages from the page). Nothing was sent.");
-        }
-
-        if (await control.GetAttributeAsync("aria-disabled") == "true")
-        {
-            throw AlreadyReplied(pageId, postId, commentId, "its 'Send message' link is greyed out");
+            case "replied":
+                throw AlreadyReplied(pageId, postId, commentId, $"the comment shows '{action.Name}'");
+            case "disabled":
+                throw AlreadyReplied(pageId, postId, commentId, "its 'Send message' link is greyed out");
+            case "none" when action.Shown == 0:
+                throw new InvalidOperationException(
+                    $"Comment not found: comment {commentId} is not shown on the page ({action.Copies} hidden copies). Nothing was sent.");
+            case "none":
+                throw new InvalidOperationException(
+                    $"not_allowed: there is no 'Send message' link under comment {commentId} (its actions: {action.Names}). " +
+                    "The comment may be too old, or the person does not accept messages from the page. Nothing was sent.");
         }
 
         step("open the private reply dialog");
         var dialogsBefore = await page.Locator("[role=dialog]").CountAsync();
-        await control.ClickAsync(new() { Timeout = 10000 });
+        await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+        await page.Locator("[data-fbm-action='send']").First.ClickAsync(new() { Timeout = 10000 });
         var dialog = await WaitForPrivateReplyDialogAsync(page, dialogsBefore)
             ?? throw new InvalidOperationException(
                 $"Clicked 'Send message' under comment {commentId}, but no private reply dialog opened. Nothing was sent.");
@@ -629,6 +678,33 @@ public class FacebookAutomation
 
         _logger.LogInformation("✅ Private reply sent to comment {CommentId} ({Recipient})", commentId, recipientId);
         await Human.PauseAsync(2000, 4000);
+    }
+
+    private sealed record CommentAction(string Kind, string? Name, int Copies, int Shown, string Names);
+
+    /// <summary>Looks for the comment's private reply action for up to 6 seconds (the row can render late).</summary>
+    private static async Task<CommentAction> FindCommentActionAsync(IPage page, string commentId)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(6);
+        while (true)
+        {
+            var found = await page.EvaluateAsync<JsonElement>(FindCommentActionScript, new object[]
+            {
+                commentId, SendMessageControlName.ToString(), PrivateReplySentControlName.ToString()
+            });
+            var action = new CommentAction(
+                found.GetProperty("kind").GetString() ?? "none",
+                found.GetProperty("name").ValueKind == JsonValueKind.String ? found.GetProperty("name").GetString() : null,
+                found.GetProperty("copies").GetInt32(),
+                found.GetProperty("shown").GetInt32(),
+                found.GetProperty("names").GetString() ?? string.Empty);
+            if (action.Kind != "none" || DateTime.UtcNow >= deadline)
+            {
+                return action;
+            }
+
+            await page.WaitForTimeoutAsync(500);
+        }
     }
 
     /// <summary>The private reply dialog that opened: one whose text says "private reply", else a new dialog with a box.</summary>

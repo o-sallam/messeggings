@@ -389,7 +389,7 @@ When `status` is `Failed`, `errorMessage` says why. What your system should do:
 | `Clicked Switch, but the session is not acting as page` | The page switch didn't take effect. | Retry once; if it repeats, alert an admin. |
 | `The session is acting as page` | You sent without `pageId` while the account is on a page. | Always send `pageId`. |
 | `Could not find the message box` | (Without `commentId`.) No conversation with `recipientId`: they never wrote to the page. | Send again **with `postId` and `commentId`** (their comment). |
-| `already_replied` | (With `commentId`.) The comment already got a private reply: from this service, or Facebook shows one (greyed-out link, "View message", or the dialog says so). Nothing was sent. | Don't retry. Mark the comment as messaged. |
+| `already_replied` | (With `commentId`.) The comment already got a private reply: from this service, or Facebook shows one ("See response" / "عرض الرد", "View message", a greyed-out link, or the dialog says so). Nothing was sent. | Don't retry. Mark the comment as messaged. |
 | `not_allowed` | (With `commentId`.) No **Send message** under the comment (too old, the person does not accept messages, or Facebook's layout changed), or the comment is the page's own. Nothing was sent. | Don't retry. Hand to a human; check the screenshot. |
 | `recipient_mismatch` | (With `commentId`.) The comment was written by someone else than `recipientId`. Nothing was sent. | Fix the IDs. Don't retry. |
 | `wrong_comment` | (With `commentId`.) The dialog that opened does not quote that comment or name its author. Nothing was sent. | Retry once later; then alert an admin. |
@@ -404,7 +404,9 @@ When `status` is `Failed`, `errorMessage` says why. What your system should do:
 | anything else | Unexpected (timeouts, Facebook layout change). | Retry once later; then alert an admin. The server saves a screenshot. |
 
 A failed private reply (with `commentId`) ends its `errorMessage` with the step that failed, e.g.
-`… [failed at step: find the comment's Send message link]`. Match on the start of the message, not the end.
+`… [failed at step: find the comment's Send message link, after 6s in that step; job 41s: gap wait 0s, browser 9s]`.
+Match on the start of the message, not the end. "gap wait" is the pacing pause after the previous send; time a job
+spent queued behind other jobs is not in it (compare `createdAtUtc` with when you saw it start `Sending`).
 
 ### Screenshots
 
