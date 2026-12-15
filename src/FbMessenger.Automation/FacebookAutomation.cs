@@ -30,13 +30,13 @@ public class FacebookAutomation
         new(@"^\s*(see response|view response|see reply|view message|message sent|sent|عرض الرد|عرض الرسالة|تم الإرسال|تم إرسال الرسالة|تم إرسال رسالة)\s*$",
             RegexOptions.IgnoreCase);
 
-    // Finds the private reply action in one comment's own action row and marks it with data-fbm-action. Only visible
-    // copies of the comment count (Facebook can keep hidden copies), and only controls whose nearest comment is this
-    // one (not a reply or another comment nested inside it). Returns the kind found: replied ("See response" and the
-    // like; wins over "Send message"), send, disabled (a greyed-out "Send message"), or none; plus the row's control
-    // names, for the logs.
-    private const string FindCommentActionScript = @"([id, sendPattern, repliedPattern]) => {
-      const sendRx = new RegExp(sendPattern, 'i'), repliedRx = new RegExp(repliedPattern, 'i');
+    // Finds an action in one comment's own action row and marks it with data-fbm-action. kinds is a list of
+    // [kind, pattern] in priority order (e.g. "replied" before "send"). Only visible copies of the comment count
+    // (Facebook can keep hidden copies), and only controls whose nearest comment is this one (never a reply or another
+    // comment nested inside it). Returns the kind found (or none), whether that control is greyed out, the number of
+    // copies of the comment and of shown copies, and the row's control names, for the logs.
+    private const string FindCommentActionScript = @"([id, kinds]) => {
+      const rules = kinds.map(([kind, pattern]) => [kind, new RegExp(pattern, 'i')]);
       const visible = el => {
         const r = el.getBoundingClientRect(), s = getComputedStyle(el);
         return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && !el.closest('[aria-hidden=""true""]');
@@ -45,24 +45,24 @@ public class FacebookAutomation
       const boxes = [...document.querySelectorAll('[data-fbm-comment]')].filter(b => b.getAttribute('data-fbm-comment') === id);
       const shown = boxes.filter(visible);
       const names = [];
-      let send = null, replied = null;
+      let best = null;
       for (const box of shown) {
         for (const el of box.querySelectorAll('a, button, [role=button], [role=link]')) {
           if (el.closest('[data-fbm-comment]') !== box || !visible(el)) continue;
           const name = (el.getAttribute('aria-label') || el.innerText || '').trim().replace(/\s+/g, ' ');
           if (!name || name.length > 40) continue;
           names.push(name);
-          if (!replied && repliedRx.test(name)) replied = { el, name };
-          if (!send && sendRx.test(name)) send = { el, name };
+          const rank = rules.findIndex(([, rx]) => rx.test(name));
+          if (rank >= 0 && (!best || rank < best.rank)) best = { el, name, rank };
         }
-        if (send || replied) break;
+        if (best) break;
       }
-      const found = replied || send;
-      let kind = 'none';
-      if (replied) kind = 'replied';
-      else if (send) kind = send.el.getAttribute('aria-disabled') === 'true' || send.el.hasAttribute('disabled') ? 'disabled' : 'send';
-      if (found) found.el.setAttribute('data-fbm-action', kind);
-      return { kind, name: found ? found.name : null, copies: boxes.length, shown: shown.length, names: names.join(', ') };
+      if (best) best.el.setAttribute('data-fbm-action', rules[best.rank][0]);
+      return {
+        kind: best ? rules[best.rank][0] : 'none', name: best ? best.name : null,
+        disabled: !!best && (best.el.getAttribute('aria-disabled') === 'true' || best.el.hasAttribute('disabled')),
+        copies: boxes.length, shown: shown.length, names: names.join(', ')
+      };
     }";
 
     // The private reply dialog: "Send a private reply to {name}'s comment in Messenger".
@@ -181,19 +181,26 @@ public class FacebookAutomation
 
       const links = [...document.querySelectorAll('a[href*=""comment_id=""]')];
       const idOfLink = new Map(links.map(a => [a, commentIdOf(a.getAttribute('href'))]));
+      // Without an article: the largest ancestor that holds no other comment, does not reach a landmark, a dialog, a
+      // feed unit or a text box (the comment composer), and has a size (a lone comment would otherwise climb up to a
+      // zero-size wrapper, which can never be clicked or scrolled to).
+      const BOUNDARY = '[role=""dialog""],[role=""main""],[role=""complementary""],[role=""banner""],[role=""navigation""],[aria-posinset],form';
+      const sized = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
       const containerOf = link => {
         const article = link.closest('[role=""article""]');
         if (article) return { el: article, article: true };
         const own = idOfLink.get(link);
-        let el = link;
+        let el = link, best = sized(link) ? link : null;
         for (let depth = 0; depth < 20 && el.parentElement && el.parentElement !== document.body; depth++) {
           const parent = el.parentElement;
+          if (parent.matches(BOUNDARY) || parent.querySelector('[contenteditable=""true""]')) break;
           const other = [...parent.querySelectorAll('a[href*=""comment_id=""]')]
             .some(a => { const c = idOfLink.get(a) || commentIdOf(a.getAttribute('href')); return c && c.id !== own.id; });
           if (other) break;
           el = parent;
+          if (sized(el)) best = el;
         }
-        return { el, article: false };
+        return { el: best || el, article: false };
       };
 
       const groups = new Map();
@@ -563,7 +570,8 @@ public class FacebookAutomation
         step("find the comment's Send message link");
         // No hover and no scrolling of the comment first: the link is found in the comment's own action row and
         // clicked directly (the click scrolls it into view).
-        var action = await FindCommentActionAsync(page, commentId);
+        var action = await FindCommentActionAsync(page, commentId,
+            new[] { ("replied", PrivateReplySentControlName), ("send", SendMessageControlName) }, notes);
         _logger.LogInformation(
             "Private reply to comment {CommentId}: action row [{Names}] -> {Kind} ({Shown} of {Copies} copies of the comment shown)",
             commentId, action.Names, action.Kind, action.Shown, action.Copies);
@@ -571,11 +579,12 @@ public class FacebookAutomation
         {
             case "replied":
                 throw AlreadyReplied(pageId, postId, commentId, $"the comment shows '{action.Name}'");
-            case "disabled":
+            case "send" when action.Disabled:
                 throw AlreadyReplied(pageId, postId, commentId, "its 'Send message' link is greyed out");
             case "none" when action.Shown == 0:
                 throw new InvalidOperationException(
-                    $"Comment not found: comment {commentId} is not shown on the page ({action.Copies} hidden copies). Nothing was sent.");
+                    $"Comment not found: comment {commentId} is in the page but not shown, even after trying to show the " +
+                    $"comments ({action.Copies} hidden copies; tried: {string.Join(" | ", notes)}). Nothing was sent.");
             case "none":
                 throw new InvalidOperationException(
                     $"not_allowed: there is no 'Send message' link under comment {commentId} (its actions: {action.Names}). " +
@@ -680,25 +689,54 @@ public class FacebookAutomation
         await Human.PauseAsync(2000, 4000);
     }
 
-    private sealed record CommentAction(string Kind, string? Name, int Copies, int Shown, string Names);
+    private sealed record CommentAction(string Kind, string? Name, bool Disabled, int Copies, int Shown, string Names);
 
-    /// <summary>Looks for the comment's private reply action for up to 6 seconds (the row can render late).</summary>
-    private static async Task<CommentAction> FindCommentActionAsync(IPage page, string commentId)
+    /// <summary>
+    /// Looks for one of the actions (kind, name pattern) in the comment's own row for up to 6 seconds (the row can
+    /// render late). If no copy of the comment is shown, tries once to show the comments (e.g. open a reel's comments
+    /// panel) and looks again.
+    /// </summary>
+    private async Task<CommentAction> FindCommentActionAsync(
+        IPage page, string commentId, IReadOnlyList<(string Kind, Regex Name)> kinds, List<string> notes)
     {
+        var action = await PollCommentActionAsync(page, commentId, kinds);
+        if (action.Shown > 0)
+        {
+            return action;
+        }
+
+        _logger.LogInformation(
+            "Comment {CommentId} is in the page but not shown ({Copies} hidden copies); trying to show the comments",
+            commentId, action.Copies);
+        await TryShowCommentsAsync(page, notes);
+        try
+        {
+            await WaitForCommentAsync(page, commentId, 15, notes);
+        }
+        catch (InvalidOperationException)
+        {
+            return action;
+        }
+
+        return await PollCommentActionAsync(page, commentId, kinds);
+    }
+
+    private static async Task<CommentAction> PollCommentActionAsync(
+        IPage page, string commentId, IReadOnlyList<(string Kind, Regex Name)> kinds)
+    {
+        var rules = kinds.Select(k => new[] { k.Kind, k.Name.ToString() }).ToArray();
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(6);
         while (true)
         {
-            var found = await page.EvaluateAsync<JsonElement>(FindCommentActionScript, new object[]
-            {
-                commentId, SendMessageControlName.ToString(), PrivateReplySentControlName.ToString()
-            });
+            var found = await page.EvaluateAsync<JsonElement>(FindCommentActionScript, new object[] { commentId, rules });
             var action = new CommentAction(
                 found.GetProperty("kind").GetString() ?? "none",
                 found.GetProperty("name").ValueKind == JsonValueKind.String ? found.GetProperty("name").GetString() : null,
+                found.GetProperty("disabled").GetBoolean(),
                 found.GetProperty("copies").GetInt32(),
                 found.GetProperty("shown").GetInt32(),
                 found.GetProperty("names").GetString() ?? string.Empty);
-            if (action.Kind != "none" || DateTime.UtcNow >= deadline)
+            if (action.Kind != "none" || action.Shown == 0 || DateTime.UtcNow >= deadline)
             {
                 return action;
             }
@@ -817,69 +855,79 @@ public class FacebookAutomation
         _pacer.EnsureDailyQuota();
         await _pacer.WaitForGapAsync();
 
-        return await WithBrowserAsync(pageId, async (context, page) =>
+        return await WithBrowserAsync(pageId, (context, page) =>
+            ReplyStepsAsync(context, page, pageId, postId, commentId, message, timeoutSec));
+    }
+
+    /// <summary>The public reply itself, in an open browser already acting as the page.</summary>
+    private async Task<CommentReplyResult> ReplyStepsAsync(
+        IBrowserContext context, IPage page, string pageId, string postId, string commentId, string message, int timeoutSec)
+    {
+        var notes = new List<string>();
+        await OpenCommentsAsync(page, pageId, postId, commentId, timeoutSec, notes);
+
+        var comment = await WaitForCommentAsync(page, commentId, Math.Min(timeoutSec, 60), notes);
+        if (IsPage(comment.Author, pageId))
         {
-            var notes = new List<string>();
-            await OpenCommentsAsync(page, pageId, postId, commentId, timeoutSec, notes);
+            throw new InvalidOperationException($"Comment {commentId} was written by the page itself; not replying to it.");
+        }
 
-            var comment = await WaitForCommentAsync(page, commentId, Math.Min(timeoutSec, 60), notes);
-            if (IsPage(comment.Author, pageId))
+        // The post's own ID as the posts read saved it; a reel's comment links may name another ID.
+        var storyId = _posts.Find(pageId, postId)?.StoryId ?? comment.PostId ?? postId;
+
+        // The comment is on the page's post: record its author now, even if the reply below fails.
+        if (comment.Author.UserId is not null || comment.Author.Username is not null)
+        {
+            _commenters.Record(pageId, comment.Author, storyId, commentId);
+        }
+
+        // The Reply control of this comment's own row (a shown copy, never a reply nested in it), clicked directly:
+        // the click scrolls it into view.
+        var action = await FindCommentActionAsync(page, commentId, new[] { ("reply", ReplyControlName) }, notes);
+        _logger.LogInformation(
+            "Reply to comment {CommentId}: action row [{Names}] -> {Kind} ({Shown} of {Copies} copies of the comment shown)",
+            commentId, action.Names, action.Kind, action.Shown, action.Copies);
+        if (action.Shown == 0)
+        {
+            throw new InvalidOperationException(
+                $"Comment {commentId} was found in the page but is not shown, even after trying to show the comments " +
+                $"({action.Copies} hidden copies; tried: {string.Join(" | ", notes)}). Nothing was posted.");
+        }
+
+        if (action.Kind == "none")
+        {
+            throw new InvalidOperationException(
+                $"No 'Reply' control found under comment {commentId} (its actions: {action.Names}). Comments may be turned off for this post.");
+        }
+
+        await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+        await page.Locator("[data-fbm-action='reply']").First.ClickAsync(new() { Timeout = 10000 });
+
+        var box = await WaitForReplyBoxAsync(page);
+
+        // The box may already hold a tag of the commenter's name, with the caret after it: type at the caret.
+        await TypeAndSubmitAsync(box, message, clickFirst: false);
+        await EnsureSubmittedAsync(box, message);
+        _logger.LogInformation("✅ Replied to comment {CommentId}", commentId);
+
+        // An author shown only by username (or a /people/ link) gets their numeric ID looked up after the reply,
+        // so the reply isn't delayed.
+        // The reply is posted: nothing after this may fail the job, or a caller would retry and reply twice.
+        var author = comment.Author;
+        try
+        {
+            author = await CompleteAuthorAsync(context, comment.Author, comment.ProfilePath, new LookupBudget(1));
+            if (author != comment.Author && !IsPage(author, pageId) && (author.UserId ?? author.Username) is not null)
             {
-                throw new InvalidOperationException($"Comment {commentId} was written by the page itself; not replying to it.");
+                _commenters.Record(pageId, author, storyId, commentId);
             }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError("Replied, but could not record the commenter's ID: {Error}", ex.Message);
+        }
 
-            // The post's own ID as the posts read saved it; a reel's comment links may name another ID.
-            var storyId = _posts.Find(pageId, postId)?.StoryId ?? comment.PostId ?? postId;
-
-            // The comment is on the page's post: record its author now, even if the reply below fails.
-            if (comment.Author.UserId is not null || comment.Author.Username is not null)
-            {
-                _commenters.Record(pageId, comment.Author, storyId, commentId);
-            }
-
-            var article = page.Locator($"[data-fbm-comment='{commentId}']").First;
-            await article.ScrollIntoViewIfNeededAsync();
-            await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
-
-            var replyControl = article.GetByRole(AriaRole.Button, new() { NameRegex = ReplyControlName })
-                .Or(article.GetByRole(AriaRole.Link, new() { NameRegex = ReplyControlName }))
-                .First;
-            try
-            {
-                await replyControl.ClickAsync(new() { Timeout = 15000 });
-            }
-            catch (TimeoutException)
-            {
-                throw new InvalidOperationException(
-                    $"No 'Reply' control found under comment {commentId}. Comments may be turned off for this post.");
-            }
-
-            var box = await WaitForReplyBoxAsync(page);
-
-            // The box may already hold a tag of the commenter's name, with the caret after it: type at the caret.
-            await TypeAndSubmitAsync(box, message, clickFirst: false);
-            await EnsureSubmittedAsync(box, message);
-            _logger.LogInformation("✅ Replied to comment {CommentId}", commentId);
-
-            // An author shown only by username (or a /people/ link) gets their numeric ID looked up after the reply,
-            // so the reply isn't delayed.
-            // The reply is posted: nothing after this may fail the job, or a caller would retry and reply twice.
-            var author = comment.Author;
-            try
-            {
-                author = await CompleteAuthorAsync(context, comment.Author, comment.ProfilePath, new LookupBudget(1));
-                if (author != comment.Author && !IsPage(author, pageId) && (author.UserId ?? author.Username) is not null)
-                {
-                    _commenters.Record(pageId, author, storyId, commentId);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError("Replied, but could not record the commenter's ID: {Error}", ex.Message);
-            }
-
-            return new CommentReplyResult(author, comment.Text);
-        });
+        return new CommentReplyResult(author, comment.Text);
     }
 
     /// <summary>
@@ -1637,6 +1685,14 @@ public class FacebookAutomation
             return true;
         }
 
+        // Comments in the page that none of the controls showed: still readable (a scan reads them), so no detour.
+        var hidden = await page.Locator("a[href*='comment_id=']").CountAsync();
+        if (hidden > 0)
+        {
+            notes.Add($"{hidden} comment links are in the page but not shown");
+            return true;
+        }
+
         // A reel whose comments panel opened but shows no comment has none to show: its video page would only
         // send the browser back to the same reel.
         var videoId = VideoIdOf(page.Url) ?? _posts.Find(pageId, postId)?.VideoId;
@@ -1833,11 +1889,15 @@ public class FacebookAutomation
         return true;
     }
 
+    /// <summary>
+    /// Waits for a comment that is shown (a hidden copy does not count: the reel viewer can hold its comments in the
+    /// page before its comments panel is opened, and such a comment cannot be clicked).
+    /// </summary>
     private static async Task<bool> WaitForAnyCommentAsync(IPage page, int timeoutSec)
     {
         try
         {
-            await page.Locator("a[href*='comment_id=']").First.WaitForAsync(new()
+            await page.Locator("a[href*='comment_id=']").Filter(new() { Visible = true }).First.WaitForAsync(new()
             {
                 State = WaitForSelectorState.Attached,
                 Timeout = timeoutSec * 1000
@@ -1894,9 +1954,16 @@ public class FacebookAutomation
                 continue;
             }
 
-            await first.ScrollIntoViewIfNeededAsync();
             await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
-            await first.ClickAsync(new() { Timeout = 10000 });
+            try
+            {
+                await first.ClickAsync(new() { Timeout = 10000 });
+            }
+            catch (TimeoutException)
+            {
+                continue;
+            }
+
             await Human.PauseAsync(1500, 3000); // let the new comments render
             return true;
         }

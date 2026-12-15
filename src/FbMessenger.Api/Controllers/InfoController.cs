@@ -13,10 +13,21 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.6.2";
+    public const string Version = "1.6.3";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.6.3",
+            date = "2026-12-15",
+            changes = new[]
+            {
+                "Fixed: a private reply failed with \"Comment not found: ... not shown on the page (1 hidden copies)\", and a public reply with \"ScrollIntoViewIfNeededAsync: Timeout ... element is not visible\", on a comment the page did show. A comment without an article (e.g. in a reel's panel, or a post's only comment) got a container that climbed up to a zero-size wrapper; it now stops at the largest ancestor that has a size, and never reaches past a landmark, dialog, feed unit or text box.",
+                "Comments count as shown only when visible: a reel that holds hidden copies of its comments has its comments panel opened first. When a comment is still not shown, the comments are shown once more before giving up.",
+                "Public replies click the Reply of the comment's own action row (never a reply nested in it), with no scroll first; \"No 'Reply' control\" lists the actions the row showed."
+            }
+        },
         new
         {
             version = "1.6.2",
