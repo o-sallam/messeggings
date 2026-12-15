@@ -37,6 +37,13 @@ public sealed class StoryHarvest
     private readonly HashSet<string> _reelIds = new();
     private readonly List<Task> _pending = new();
 
+    // One response body at a time: a feed or Reels tab response can be over 10 MB, and reading several at once
+    // (each copied through Playwright's driver) took hundreds of MB.
+    private readonly SemaphoreSlim _reading = new(1, 1);
+
+    // Only the queries that load the page's posts and reels carry stories; the many others are not read at all.
+    private static readonly Regex StoryQueryName = new(@"Timeline|Feed|Reel|Short|Stor|Profile|Page|Channel|Video", RegexOptions.Compiled);
+
     /// <summary>Starts reading the page's GraphQL responses (the feed and Reels tab load their posts through them).</summary>
     public void Watch(IPage page) => page.Response += OnResponse;
 
@@ -62,13 +69,19 @@ public sealed class StoryHarvest
             return;
         }
 
+        await _reading.WaitAsync();
         try
         {
             Add(await response.TextAsync());
+            ReleaseMemory();
         }
         catch (PlaywrightException)
         {
             // The body is gone (e.g. the page navigated on); the GraphQL responses still count.
+        }
+        finally
+        {
+            _reading.Release();
         }
     }
 
@@ -106,6 +119,26 @@ public sealed class StoryHarvest
         {
             return videoId is not null && _reelIds.Contains(videoId);
         }
+    }
+
+    private static void ReleaseMemory()
+    {
+        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+    }
+
+    /// <summary>The query's name (fb_api_req_friendly_name in the request's form data), if it has one.</summary>
+    private static string? FriendlyName(string? postData)
+    {
+        const string key = "fb_api_req_friendly_name=";
+        var at = postData?.IndexOf(key, StringComparison.Ordinal) ?? -1;
+        if (at < 0)
+        {
+            return null;
+        }
+
+        var end = postData!.IndexOf('&', at);
+        return Uri.UnescapeDataString(end < 0 ? postData[(at + key.Length)..] : postData[(at + key.Length)..end]);
     }
 
     /// <summary>Reads the stories in one response's text.</summary>
@@ -169,6 +202,10 @@ public sealed class StoryHarvest
         }
     }
 
+    /// <summary>GraphQL responses read, and those skipped as not about posts (for the logs).</summary>
+    public int ResponsesRead { get; private set; }
+    public int ResponsesSkipped { get; private set; }
+
     private void OnResponse(object? sender, IResponse response)
     {
         if (!response.Url.Contains("/api/graphql", StringComparison.Ordinal))
@@ -176,15 +213,48 @@ public sealed class StoryHarvest
             return;
         }
 
+        string? name;
+        try
+        {
+            name = FriendlyName(response.Request.PostData);
+        }
+        catch (Exception)
+        {
+            name = null;
+        }
+
+        if (name is not null && !StoryQueryName.IsMatch(name))
+        {
+            lock (_lock)
+            {
+                ResponsesSkipped++;
+            }
+
+            return;
+        }
+
         var read = Task.Run(async () =>
         {
+            await _reading.WaitAsync();
             try
             {
                 Add(await response.TextAsync());
+                lock (_lock)
+                {
+                    ResponsesRead++;
+                }
+
+                // A body of 10+ MB leaves several large copies behind (Playwright moves it as base64 JSON); give the
+                // memory back now instead of letting the next ones pile on top (the container has a memory limit).
+                ReleaseMemory();
             }
             catch (Exception)
             {
                 // Not every response keeps its body (e.g. after a navigation or when the browser closed).
+            }
+            finally
+            {
+                _reading.Release();
             }
         });
 

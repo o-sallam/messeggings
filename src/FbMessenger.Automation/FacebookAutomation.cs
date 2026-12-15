@@ -1460,6 +1460,11 @@ public class FacebookAutomation
 
                 // With a database, the used login is saved there now and then (never throws).
                 await _sessionManager.PersistProfileAsync(force: false);
+
+                // The container has a memory limit: log what the service holds after each job, to see a trend.
+                using var self = System.Diagnostics.Process.GetCurrentProcess();
+                _logger.LogInformation("Memory after the job: {WorkingSet} MB in use, {Managed} MB managed",
+                    self.WorkingSet64 / 1048576, GC.GetTotalMemory(false) / 1048576);
             }
         }
         finally

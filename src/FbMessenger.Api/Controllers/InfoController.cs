@@ -13,10 +13,20 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.6.1";
+    public const string Version = "1.6.2";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.6.2",
+            date = "2026-12-15",
+            changes = new[]
+            {
+                "Less memory in the posts read: Facebook's responses about posts and reels (10+ MB each) are read one at a time and their memory is freed right after; other responses are not read. The .NET workstation GC is used (smaller heap). Meant to stop the container restarting during a posts read, which lost the running job.",
+                "The memory in use is logged after every job."
+            }
+        },
         new
         {
             version = "1.6.1",
