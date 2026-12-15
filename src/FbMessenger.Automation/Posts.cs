@@ -75,6 +75,12 @@ public sealed class StoredPost
     public DateTime? CommentsScannedUtc { get; set; }
     public List<ScannedComment> Comments { get; set; } = new();
 
+    /// <summary>
+    /// Comments of this post that got a private reply (the comment's "Send message") from this service: comment ID to
+    /// the time it was sent. Facebook allows one per comment.
+    /// </summary>
+    public Dictionary<string, DateTime> PrivateReplies { get; set; } = new();
+
     public bool Matches(string id) =>
         id == PostId || id == StoryId || id == VideoId || id == Pfbid || id == PhotoId;
 }
@@ -198,6 +204,41 @@ public sealed class PostStore
         }
     }
 
+    /// <summary>When this service sent a private reply to the comment, if it did (on any post of the page).</summary>
+    public DateTime? PrivateReplySentUtc(string pageId, string commentId)
+    {
+        lock (_lock)
+        {
+            foreach (var post in Load().Where(p => p.PageId == pageId))
+            {
+                if (post.PrivateReplies.TryGetValue(commentId, out var sent))
+                {
+                    return sent;
+                }
+            }
+
+            return null;
+        }
+    }
+
+    /// <summary>Records that the comment got a private reply (or that Facebook says it already has one).</summary>
+    public void RecordPrivateReply(string pageId, string postId, string commentId, DateTime sentUtc)
+    {
+        lock (_lock)
+        {
+            var all = Load();
+            var entry = FindUnlocked(all, pageId, new[] { postId });
+            if (entry is null)
+            {
+                entry = new StoredPost { PageId = pageId, PostId = postId, FirstSeenUtc = sentUtc, LastSeenUtc = sentUtc };
+                all.Add(entry);
+            }
+
+            entry.PrivateReplies.TryAdd(commentId, sentUtc);
+            Save(all);
+        }
+    }
+
     /// <summary>The page's posts: the last feed read in feed order, then older ones, newest first.</summary>
     public IReadOnlyList<StoredPost> List(string pageId)
     {
@@ -270,6 +311,7 @@ public sealed class PostStore
         FirstSeenUtc = p.FirstSeenUtc,
         LastSeenUtc = p.LastSeenUtc,
         CommentsScannedUtc = p.CommentsScannedUtc,
-        Comments = p.Comments.ToList()
+        Comments = p.Comments.ToList(),
+        PrivateReplies = new Dictionary<string, DateTime>(p.PrivateReplies)
     };
 }

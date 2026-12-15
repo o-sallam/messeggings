@@ -20,6 +20,33 @@ public class FacebookAutomation
     private static readonly Regex ReplyControlName =
         new(@"^\s*(reply|رد|الرد|ردّ)\s*$", RegexOptions.IgnoreCase);
 
+    // The "Send message" action under a comment: Facebook's private reply to the comment, as the page.
+    private static readonly Regex SendMessageControlName =
+        new(@"^\s*(send message|send a message|message|إرسال رسالة|ارسال رسالة|أرسل رسالة|إرسال رسالة خاصة|مراسلة)\s*$",
+            RegexOptions.IgnoreCase);
+
+    // What a comment's action row shows instead of "Send message" once a private reply was sent.
+    private static readonly Regex PrivateReplySentControlName =
+        new(@"^\s*(view message|message sent|sent|عرض الرسالة|تم الإرسال|تم إرسال الرسالة|تم إرسال رسالة)\s*$",
+            RegexOptions.IgnoreCase);
+
+    // The private reply dialog: "Send a private reply to {name}'s comment in Messenger".
+    private static readonly Regex PrivateReplyDialogText =
+        new(@"private reply|رد خاص|ردًا خاصًا|ردا خاصا|رد بشكل خاص|ردًا بشكل خاص|رسالة خاصة", RegexOptions.IgnoreCase);
+
+    // The dialog's send button ("Send Message").
+    private static readonly Regex SendMessageButtonName =
+        new(@"^\s*(send message|send|إرسال الرسالة|إرسال رسالة|إرسال|ارسال|أرسل)\s*$", RegexOptions.IgnoreCase);
+
+    // Facebook saying this comment already got a private reply.
+    private static readonly Regex AlreadyRepliedText =
+        new(@"already (sent|replied|responded|messaged)|only send one|one private reply|can't send another|سبق أن|سبق وأن|بالفعل|رد واحد فقط|رسالة واحدة فقط",
+            RegexOptions.IgnoreCase);
+
+    // The dialog after a send: "Message sent" / "Sent".
+    private static readonly Regex PrivateReplyDoneText =
+        new(@"\bmessage sent\b|\bsent\b|تم الإرسال|تم إرسال", RegexOptions.IgnoreCase);
+
     // "View more comments", "View 12 more comments", "View previous comments" and their Arabic forms.
     private static readonly Regex MoreCommentsName =
         new(@"((view|see) (\d+ )?(more|previous) comments?)|(عرض (المزيد من )?(\d+ )?(التعليقات|تعليقات|تعليق|تعليقًا)( (أخرى|آخر|إضافية|السابقة))?)",
@@ -382,6 +409,318 @@ public class FacebookAutomation
             _logger.LogInformation("✅ Message sent successfully!");
             return true;
         });
+    }
+
+    /// <summary>
+    /// Sends a private message as the page through a comment's "Send message" action (Facebook's private reply to a
+    /// comment), which works for a first contact: /messages/t/{id} shows nothing for someone who never wrote to the
+    /// page. Opens the post (a reel in the reel viewer, with its comments panel), finds the comment, checks it was
+    /// written by recipientId, clicks "Send message" inside that comment only, checks the dialog quotes that comment,
+    /// types the message and clicks "Send Message". Facebook allows one private reply per comment: a comment that got
+    /// one (from this service, or as Facebook shows) fails with already_replied and nothing is sent. Same checks, daily
+    /// cap and gap as SendMessageAsync. Errors start with a code: already_replied, not_allowed, recipient_mismatch,
+    /// wrong_comment, send_unconfirmed, or "Comment not found"; each ends with the step that failed.
+    /// </summary>
+    public async Task SendPrivateReplyAsync(
+        string pageId, string recipientId, string postId, string commentId, string message, int timeoutSec = 60)
+    {
+        timeoutSec = Math.Clamp(timeoutSec, 10, 120);
+        pageId = FacebookIds.PageId(pageId);
+        postId = FacebookIds.PostId(pageId, postId);
+        commentId = FacebookIds.CommentId(commentId);
+        recipientId = recipientId.Trim();
+
+        EnsureRecipientAllowed(pageId, recipientId);
+        if (_posts.PrivateReplySentUtc(pageId, commentId) is { } sentBefore)
+        {
+            throw new InvalidOperationException(
+                $"already_replied: comment {commentId} already got a private reply at {sentBefore:yyyy-MM-dd HH:mm:ss} UTC. " +
+                "Facebook allows one per comment; nothing was sent.");
+        }
+
+        _logger.LogInformation("Sending a private reply to comment {CommentId} on post {PostId} as page {PageId}",
+            commentId, postId, pageId);
+
+        _pacer.EnsureDailyQuota();
+        await _pacer.WaitForGapAsync();
+
+        await WithBrowserAsync(pageId, async (context, page) =>
+        {
+            var step = "open the post";
+            try
+            {
+                await PrivateReplyStepsAsync(context, page, pageId, recipientId, postId, commentId, message, timeoutSec,
+                    name => step = name);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or TimeoutException or PlaywrightException)
+            {
+                _logger.LogWarning("Private reply to comment {CommentId} failed at step '{Step}': {Error}",
+                    commentId, step, ex.Message);
+                throw new InvalidOperationException($"{ex.Message.Split('\n')[0]} [failed at step: {step}]", ex);
+            }
+
+            return true;
+        });
+    }
+
+    private async Task PrivateReplyStepsAsync(
+        IBrowserContext context, IPage page, string pageId, string recipientId, string postId, string commentId,
+        string message, int timeoutSec, Action<string> step)
+    {
+        var notes = new List<string>();
+        await OpenCommentsAsync(page, pageId, postId, commentId, timeoutSec, notes);
+
+        step("find the comment");
+        RawComment comment;
+        try
+        {
+            comment = await WaitForCommentAsync(page, commentId, Math.Min(timeoutSec, 25), notes);
+        }
+        catch (InvalidOperationException)
+        {
+            throw new InvalidOperationException(
+                $"Comment not found: comment {commentId} is not on post {postId} (deleted, hidden, or a wrong ID). Nothing was sent.");
+        }
+
+        step("check the comment's author");
+        if (IsPage(comment.Author, pageId))
+        {
+            throw new InvalidOperationException($"not_allowed: comment {commentId} was written by the page itself. Nothing was sent.");
+        }
+
+        var author = comment.Author;
+        if (!IsRecipient(pageId, recipientId, author))
+        {
+            author = await CompleteAuthorAsync(context, author, comment.ProfilePath, new LookupBudget(1));
+        }
+
+        if (!IsRecipient(pageId, recipientId, author))
+        {
+            throw new InvalidOperationException(
+                $"recipient_mismatch: comment {commentId} was written by {author.Name ?? author.Username ?? author.UserId ?? "someone else"} " +
+                $"({author.UserId ?? author.Username ?? "unknown ID"}), not by recipient {recipientId}. Nothing was sent.");
+        }
+
+        step("find the comment's Send message link");
+        var container = page.Locator($"[data-fbm-comment='{commentId}']").First;
+        await container.ScrollIntoViewIfNeededAsync();
+        await container.HoverAsync(new() { Timeout = 5000 });
+        await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+
+        // Only inside this comment: another commenter's link is never clicked.
+        var control = container.GetByRole(AriaRole.Link, new() { NameRegex = SendMessageControlName })
+            .Or(container.GetByRole(AriaRole.Button, new() { NameRegex = SendMessageControlName }))
+            .First;
+        try
+        {
+            await control.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 6000 });
+        }
+        catch (TimeoutException)
+        {
+            var sentControl = container.GetByRole(AriaRole.Link, new() { NameRegex = PrivateReplySentControlName })
+                .Or(container.GetByRole(AriaRole.Button, new() { NameRegex = PrivateReplySentControlName }));
+            if (await sentControl.CountAsync() > 0)
+            {
+                throw AlreadyReplied(pageId, postId, commentId, "the comment shows its private reply as sent");
+            }
+
+            throw new InvalidOperationException(
+                $"not_allowed: there is no 'Send message' link under comment {commentId} (the comment may be too old, " +
+                "or the person does not accept messages from the page). Nothing was sent.");
+        }
+
+        if (await control.GetAttributeAsync("aria-disabled") == "true")
+        {
+            throw AlreadyReplied(pageId, postId, commentId, "its 'Send message' link is greyed out");
+        }
+
+        step("open the private reply dialog");
+        var dialogsBefore = await page.Locator("[role=dialog]").CountAsync();
+        await control.ClickAsync(new() { Timeout = 10000 });
+        var dialog = await WaitForPrivateReplyDialogAsync(page, dialogsBefore)
+            ?? throw new InvalidOperationException(
+                $"Clicked 'Send message' under comment {commentId}, but no private reply dialog opened. Nothing was sent.");
+
+        // Facebook's own words in the dialog, without the quoted comment (which could say anything).
+        var quoted = Normalize(comment.Text ?? string.Empty);
+        string Own(string text) => quoted.Length > 0 ? text.Replace(quoted, " ", StringComparison.Ordinal) : text;
+
+        var dialogText = Normalize(await dialog.InnerTextAsync(new() { Timeout = 5000 }));
+        if (AlreadyRepliedText.IsMatch(Own(dialogText)))
+        {
+            await page.Keyboard.PressAsync("Escape");
+            throw AlreadyReplied(pageId, postId, commentId, "Facebook's dialog says a private reply was already sent");
+        }
+
+        step("check the dialog is for this comment");
+        if (!QuotesComment(dialogText, comment.Text, author.Name))
+        {
+            await page.Keyboard.PressAsync("Escape");
+            throw new InvalidOperationException(
+                $"wrong_comment: the private reply dialog does not quote comment {commentId} or name its author. Nothing was sent.");
+        }
+
+        step("type the message");
+        var box = dialog.Locator("[contenteditable='true'], textarea").First;
+        try
+        {
+            await box.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 8000 });
+        }
+        catch (TimeoutException)
+        {
+            throw new InvalidOperationException("The private reply dialog has no message box. Nothing was sent.");
+        }
+
+        await TypeAsync(box, message, clickFirst: true);
+
+        step("click Send Message");
+        var send = dialog.GetByRole(AriaRole.Button, new() { NameRegex = SendMessageButtonName }).Last;
+        try
+        {
+            await send.WaitForAsync(new() { State = WaitForSelectorState.Visible, Timeout = 5000 });
+        }
+        catch (TimeoutException)
+        {
+            throw new InvalidOperationException("The private reply dialog has no 'Send Message' button. Nothing was sent.");
+        }
+
+        await send.ClickAsync(new() { Timeout = 10000 });
+
+        // Clicked: from here the message may be out. Counted and recorded now, so a retry can never send it twice.
+        _pacer.RecordSent();
+        try
+        {
+            _posts.RecordPrivateReply(pageId, postId, commentId, DateTime.UtcNow);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError("Sent a private reply to comment {CommentId}, but could not record it: {Error}", commentId, ex.Message);
+        }
+
+        step("confirm the message was sent");
+        // Sent: the dialog closes, or shows "Message sent", or its box is emptied.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
+        var confirmed = false;
+        while (!confirmed && DateTime.UtcNow < deadline)
+        {
+            await page.WaitForTimeoutAsync(1000);
+            if (await dialog.CountAsync() == 0 || !await dialog.IsVisibleAsync())
+            {
+                confirmed = true;
+                break;
+            }
+
+            var text = Own(Normalize(await dialog.InnerTextAsync(new() { Timeout = 3000 })));
+            if (AlreadyRepliedText.IsMatch(text))
+            {
+                throw new InvalidOperationException(
+                    $"already_replied: Facebook refused: comment {commentId} already had a private reply.");
+            }
+
+            confirmed = PrivateReplyDoneText.IsMatch(text) || !await BoxHoldsAsync(box, message);
+        }
+
+        if (!confirmed)
+        {
+            throw new InvalidOperationException(
+                "send_unconfirmed: clicked 'Send Message', but the dialog stayed open with the message in it. It may " +
+                "not have been sent; it is not retried (check the page's inbox).");
+        }
+
+        _logger.LogInformation("✅ Private reply sent to comment {CommentId} ({Recipient})", commentId, recipientId);
+        await Human.PauseAsync(2000, 4000);
+    }
+
+    /// <summary>The private reply dialog that opened: one whose text says "private reply", else a new dialog with a box.</summary>
+    private static async Task<ILocator?> WaitForPrivateReplyDialogAsync(IPage page, int dialogsBefore)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            await page.WaitForTimeoutAsync(500);
+            var named = page.Locator("[role=dialog]").Filter(new() { HasTextRegex = PrivateReplyDialogText });
+            if (await named.CountAsync() > 0 && await named.Last.IsVisibleAsync())
+            {
+                await named.Last.EvaluateAsync("el => el.setAttribute('data-fbm-private-reply', '1')");
+                return page.Locator("[data-fbm-private-reply='1']").First;
+            }
+
+            var dialogs = page.Locator("[role=dialog]");
+            var count = await dialogs.CountAsync();
+            if (count > dialogsBefore)
+            {
+                var last = dialogs.Nth(count - 1);
+                if (await last.Locator("[contenteditable='true'], textarea").CountAsync() > 0)
+                {
+                    await last.EvaluateAsync("el => el.setAttribute('data-fbm-private-reply', '1')");
+                    return page.Locator("[data-fbm-private-reply='1']").First;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>The dialog quotes the comment (its first words) or names its author.</summary>
+    private static bool QuotesComment(string dialogText, string? commentText, string? authorName)
+    {
+        var quote = Normalize(commentText ?? string.Empty);
+        quote = quote[..Math.Min(quote.Length, 15)];
+        var name = Normalize(authorName ?? string.Empty);
+        return (quote.Length > 0 && dialogText.Contains(quote, StringComparison.OrdinalIgnoreCase))
+            || (name.Length > 0 && dialogText.Contains(name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static string Normalize(string text) => Regex.Replace(text, @"\s+", " ").Trim();
+
+    private static async Task<bool> BoxHoldsAsync(ILocator box, string message)
+    {
+        var probe = Normalize(message);
+        probe = probe[..Math.Min(probe.Length, 20)];
+        try
+        {
+            if (await box.CountAsync() == 0)
+            {
+                return false;
+            }
+
+            var value = await box.EvaluateAsync<string>("el => el.value ?? el.innerText ?? ''");
+            return probe.Length > 0 && Normalize(value).Contains(probe, StringComparison.Ordinal);
+        }
+        catch (PlaywrightException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Records the comment as replied (so later sends fail at once) and returns the error to throw.</summary>
+    private InvalidOperationException AlreadyReplied(string pageId, string postId, string commentId, string why)
+    {
+        try
+        {
+            _posts.RecordPrivateReply(pageId, postId, commentId, DateTime.UtcNow);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning("Could not record comment {CommentId} as replied: {Error}", commentId, ex.Message);
+        }
+
+        return new InvalidOperationException(
+            $"already_replied: comment {commentId} already got a private reply ({why}). Facebook allows one per comment; nothing was sent.");
+    }
+
+    /// <summary>The comment's author is the recipient: same numeric ID or username, or the same known commenter.</summary>
+    private bool IsRecipient(string pageId, string recipientId, CommentAuthor author)
+    {
+        if (recipientId == author.UserId || string.Equals(recipientId, author.Username, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var known = _commenters.Find(pageId, recipientId);
+        return known is not null
+            && ((author.UserId is not null && known.UserId == author.UserId)
+                || (author.Username is not null && string.Equals(known.Username, author.Username, StringComparison.OrdinalIgnoreCase)));
     }
 
     /// <summary>
@@ -1034,9 +1373,9 @@ public class FacebookAutomation
 
                 return await action(context, page);
             }
-            catch
+            catch (Exception ex)
             {
-                await SaveScreenshotAsync(page, "error");
+                await SaveScreenshotAsync(page, "error", ex.Message);
                 throw;
             }
             finally
@@ -1506,6 +1845,17 @@ public class FacebookAutomation
 
     private async Task TypeAndSubmitAsync(ILocator box, string message, bool clickFirst)
     {
+        await TypeAsync(box, message, clickFirst);
+        await box.PressAsync("Enter");
+        _pacer.RecordSent();
+
+        // Give the send time to finish before the browser closes.
+        await Human.PauseAsync(2000, 4000);
+    }
+
+    /// <summary>Types the message like a person: one character at a time, newlines as Shift+Enter. Does not send.</summary>
+    private async Task TypeAsync(ILocator box, string message, bool clickFirst)
+    {
         await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
         if (clickFirst)
         {
@@ -1530,11 +1880,6 @@ public class FacebookAutomation
         }
 
         await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
-        await box.PressAsync("Enter");
-        _pacer.RecordSent();
-
-        // Give the send time to finish before the browser closes.
-        await Human.PauseAsync(2000, 4000);
     }
 
     /// <summary>A posted comment empties the reply box (or Facebook replaces the box). Text still there means it failed.</summary>

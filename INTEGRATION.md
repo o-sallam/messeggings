@@ -84,7 +84,32 @@ So **one send takes about 1.5–4 minutes**, and jobs queue up: with 5 jobs queu
 | `pageId` | No (default page) | The Facebook Page ID. The logged-in account must be an admin or editor of this page. Empty: the default page. |
 | `recipientId` | Yes | The person's Facebook ID (the number in `facebook.com/messages/t/<id>`). They must be in the page's commenters list (section 4): use the `userId` the comment job returned. |
 | `message` | Yes | Plain text. `\n` makes a new line in the same message. Emoji and Arabic work. |
+| `postId` | With `commentId` | The post of the comment, in any form `POST /api/Comments/reply` takes. Can be left out when `commentId` is `{postId}_{commentId}`. |
+| `commentId` | No | The recipient's comment: numeric, or `{postId}_{commentId}`. **Send it for anyone who has not written to the page yet** (see below). |
 | `timeoutSeconds` | No (60) | Max time to load a page. Clamped to 10–120. It does **not** limit the whole send. |
+
+**Two ways to send:**
+
+- **With `commentId` (private reply to a comment).** The service opens the post (a reel in the reel viewer, with
+  its comments panel), finds the comment, checks it was written by `recipientId`, clicks **Send message** under that
+  comment only, checks the dialog ("Send a private reply to …'s comment in Messenger") quotes that comment, types the
+  message and clicks **Send Message**. This works for a first contact. Facebook allows **one private reply per
+  comment**: a second send for the same comment fails at once with `already_replied`, nothing is sent. English and
+  Arabic Facebook UI.
+- **Without `commentId`.** As before: `facebook.com/messages/t/{recipientId}`. Works only for people who already have
+  a chat with the page; for anyone else Facebook shows "This content isn't available" and the job fails with
+  `Could not find the message box`.
+
+```json
+{
+  "pageId": "61560667386827",
+  "recipientId": "100006012242994",
+  "postId": "122244548684355579",
+  "commentId": "122244548684355579_1198752262552447",
+  "message": "Hello! Thanks for your comment.",
+  "timeoutSeconds": 60
+}
+```
 
 Response `202 Accepted` (also has a `Location` header pointing at the job):
 
@@ -100,7 +125,8 @@ Response `202 Accepted` (also has a `Location` header pointing at the job):
 }
 ```
 
-`400` when `recipientId` or `message` is empty: `{ "error": "message is required" }`.
+`400` when `recipientId` or `message` is empty: `{ "error": "message is required" }`; with `commentId`, also when
+`postId` is missing (and `commentId` is not `{postId}_{commentId}`), or an ID is malformed or of another page.
 
 `403` when the recipient has not commented on a post of the page (or `pageId` is missing). Nothing is queued:
 
@@ -362,7 +388,13 @@ When `status` is `Failed`, `errorMessage` says why. What your system should do:
 | `No 'Switch' control found for page` | The account isn't an admin of `pageId`, or the page ID is wrong. | Fix the configuration. Don't retry. |
 | `Clicked Switch, but the session is not acting as page` | The page switch didn't take effect. | Retry once; if it repeats, alert an admin. |
 | `The session is acting as page` | You sent without `pageId` while the account is on a page. | Always send `pageId`. |
-| `Could not find the message box` | No conversation with `recipientId`, or Facebook didn't load it. | Check the recipient ID. Retry once at most. |
+| `Could not find the message box` | (Without `commentId`.) No conversation with `recipientId`: they never wrote to the page. | Send again **with `postId` and `commentId`** (their comment). |
+| `already_replied` | (With `commentId`.) The comment already got a private reply: from this service, or Facebook shows one (greyed-out link, "View message", or the dialog says so). Nothing was sent. | Don't retry. Mark the comment as messaged. |
+| `not_allowed` | (With `commentId`.) No **Send message** under the comment (too old, the person does not accept messages, or Facebook's layout changed), or the comment is the page's own. Nothing was sent. | Don't retry. Hand to a human; check the screenshot. |
+| `recipient_mismatch` | (With `commentId`.) The comment was written by someone else than `recipientId`. Nothing was sent. | Fix the IDs. Don't retry. |
+| `wrong_comment` | (With `commentId`.) The dialog that opened does not quote that comment or name its author. Nothing was sent. | Retry once later; then alert an admin. |
+| `Comment not found` | (With `commentId`.) The comment is deleted or hidden, or the ID is wrong. Nothing was sent. | Don't retry. |
+| `send_unconfirmed` | (With `commentId`.) Send Message was clicked but the dialog stayed open. The message **may** have gone out. The comment is marked as replied. | Don't retry; a human checks the page's inbox. |
 | `Recipient ... has not commented` / `pageId is required` | The messaging rule refused it (normally caught earlier, as `403`). | Reply to or scan their comment first. |
 | `Post ... is not available on page` / `Post ... belongs to` | Wrong post ID, deleted post, or not a post of this page. | Fix the IDs. Don't retry. |
 | `Comment ... was not found on the post` | Deleted or hidden comment, or wrong comment ID. The message lists what was tried. | Don't retry, or retry once if the comment is very new. Check the screenshot. |
@@ -370,6 +402,9 @@ When `status` is `Failed`, `errorMessage` says why. What your system should do:
 | `No 'Reply' control found under comment` | Comments are turned off, or Facebook's layout changed. | Alert an admin; check the screenshot. |
 | `Clicked Reply, but no reply box opened` / `the reply text is still in the box` | The reply was not posted. | Retry once later; then alert an admin. |
 | anything else | Unexpected (timeouts, Facebook layout change). | Retry once later; then alert an admin. The server saves a screenshot. |
+
+A failed private reply (with `commentId`) ends its `errorMessage` with the step that failed, e.g.
+`… [failed at step: find the comment's Send message link]`. Match on the start of the message, not the end.
 
 ### Screenshots
 
@@ -389,7 +424,10 @@ There is **no idempotency key**: two requests with the same text send two messag
 - Retry only for the errors marked "retry" above.
 - Never resend because polling timed out or because `GET /jobs/{id}` returned 404 after a server restart.
   The message may already have been sent. Treat that as "unknown" and let a human check the conversation.
-- `Sent` means the reply was typed and Enter was pressed without an error. It is not a delivery or read receipt.
+- `Sent` means the reply was typed and Enter (or, for a private reply, Send Message) was pressed without an error, and
+  for a private reply that the dialog closed or emptied. It is not a delivery or read receipt.
+- A private reply (with `commentId`) can never be sent twice for the same comment: the service remembers it (in the
+  database) and refuses a second one with `already_replied`.
 
 ---
 

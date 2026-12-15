@@ -13,10 +13,23 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.5.0";
+    public const string Version = "1.6.0";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.6.0",
+            date = "2026-12-15",
+            changes = new[]
+            {
+                "POST /api/Messages/send takes optional postId and commentId (as POST /api/Comments/reply). With commentId the message is sent as Facebook's private reply to that comment (the comment's Send message link and dialog), which works for a first contact. Reels (reel viewer panel) and posts, English and Arabic UI.",
+                "Only the named comment's Send message is clicked; its author must be recipientId (else recipient_mismatch) and the dialog must quote the comment (else wrong_comment). Nothing is sent in either case.",
+                "One private reply per comment: a second send fails at once with already_replied (remembered in the database, or as Facebook shows it). No Send message link: not_allowed. Deleted or hidden comment: Comment not found. Dialog still open after Send Message: send_unconfirmed (not retried).",
+                "A failed private reply names the failed step in errorMessage ([failed at step: ...]) and in its error screenshot's note. Error screenshots now carry the error as their note.",
+                "Without commentId, sending is unchanged (/messages/t/{recipientId}). The daily cap, the gap and the commenters-list check apply to both."
+            }
+        },
         new
         {
             version = "1.5.0",

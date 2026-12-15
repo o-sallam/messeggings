@@ -27,6 +27,8 @@ public class MessagesController : ControllerBase
     /// Queues a private message and returns at once with a job ID. Poll GET /api/Messages/jobs/{jobId} for the
     /// result: sends are paced, so one can take a few minutes. With Facebook:Messaging:OnlyToCommenters on (the
     /// default), the recipient must have commented on a post of the page (see /api/Comments), or the call returns 403.
+    /// With postId and commentId, the message is sent as the private reply to that comment (its "Send message"), which
+    /// works for a first contact; without them, through /messages/t/{recipientId}.
     /// </summary>
     [HttpPost("send")]
     [ProducesResponseType(typeof(MessageJobResponse), StatusCodes.Status202Accepted)]
@@ -48,6 +50,30 @@ public class MessagesController : ControllerBase
         request.PageId = string.IsNullOrWhiteSpace(request.PageId) ? _automation.DefaultPageId ?? string.Empty : request.PageId.Trim();
         request.RecipientId = request.RecipientId.Trim();
 
+        var privateReply = !string.IsNullOrWhiteSpace(request.CommentId);
+        if (privateReply)
+        {
+            try
+            {
+                // A private reply is sent as the page, to the comment's author.
+                request.PageId = FacebookIds.PageId(request.PageId);
+                var rawComment = request.CommentId!.Trim();
+                var underscore = rawComment.LastIndexOf('_');
+                var postId = string.IsNullOrWhiteSpace(request.PostId) && underscore > 0 ? rawComment[..underscore] : request.PostId;
+                if (string.IsNullOrWhiteSpace(postId))
+                {
+                    return BadRequest(new { error = "postId is required with commentId (or give commentId as {postId}_{commentId})" });
+                }
+
+                request.PostId = FacebookIds.PostId(request.PageId, postId);
+                request.CommentId = FacebookIds.CommentId(rawComment);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(new { error = ex.Message });
+            }
+        }
+
         try
         {
             _automation.EnsureRecipientAllowed(request.PageId, request.RecipientId);
@@ -60,11 +86,21 @@ public class MessagesController : ControllerBase
 
         var job = _queue.Enqueue(JobKind.Message, request, async () =>
         {
-            await _automation.SendMessageAsync(
-                request.PageId, request.RecipientId, request.Message, request.TimeoutSeconds);
+            if (privateReply)
+            {
+                await _automation.SendPrivateReplyAsync(request.PageId, request.RecipientId, request.PostId!,
+                    request.CommentId!, request.Message, request.TimeoutSeconds);
+            }
+            else
+            {
+                await _automation.SendMessageAsync(
+                    request.PageId, request.RecipientId, request.Message, request.TimeoutSeconds);
+            }
+
             return null;
         });
-        _logger.LogInformation("Queued message job {JobId} for {RecipientId}", job.Id, request.RecipientId);
+        _logger.LogInformation("Queued message job {JobId} for {RecipientId}{Via}", job.Id, request.RecipientId,
+            privateReply ? $" (private reply to comment {request.CommentId})" : "");
 
         return AcceptedAtAction(nameof(GetJob), new { jobId = job.Id }, MessageJobResponse.From(job));
     }
