@@ -30,7 +30,8 @@ public class InfoController : ControllerBase
                 "POST /api/Comments/reply: the same pageId, commentId and message as a queued, running or done reply job returns that job instead of posting a second reply.",
                 "Messages and public replies go before queued scans: they wait at most for the job already running.",
                 "Faster scans: the login is checked on Facebook's home page at most every 10 minutes (a job that meets a login screen fails as not logged in and the next one checks again); no 8-second wait for comments in the reel viewer before its panel is opened; authors of comments already known are not looked up again; nothing is saved when a scan found nothing new; a post with no comments saves at most one comments-empty screenshot per 30 minutes.",
-                "maxComments and maxCommentsPerPost go up to 3000."
+                "maxComments and maxCommentsPerPost go up to 3000.",
+                "Large comment lists: each loading round reads only the comments not read yet (it re-read them all, which slowed a reel's panel with hundreds of comments more and more). A read the page does not answer within 45 s ends the scan with what was loaded (complete false, the reason in notes) instead of hanging the queue."
             }
         },
         new

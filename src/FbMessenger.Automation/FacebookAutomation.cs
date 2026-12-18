@@ -124,6 +124,7 @@ public class FacebookAutomation
     private const int MaxCommentScanStalls = 5;
     private static readonly TimeSpan MaxCommentScanTime = TimeSpan.FromMinutes(12);
     private const int MaxCommentsLimit = 3000;
+    private static readonly TimeSpan PageReadLimit = TimeSpan.FromSeconds(45);
     private const int MaxProfileLookupsPerScan = 15;
     private const int MaxFeedScrolls = 30;
 
@@ -133,7 +134,10 @@ public class FacebookAutomation
     // other comment. The author is the profile link that carries the comment's own ID (Facebook adds ?comment_id= to
     // the author link), else, in an article, its first profile link. Each container gets a data-fbm-comment
     // attribute, so it can be found again with a locator.
-    private const string ReadCommentsScript = @"() => {
+    // With onlyNew, the comments already read (their container carries data-fbm-comment with their ID) are skipped:
+    // a reel's panel with hundreds of comments made every loading round re-read them all, which took the page
+    // longer and longer and finally stalled it.
+    private const string ReadCommentsScript = @"(onlyNew) => {
       const RESERVED = new Set(['profile.php','permalink.php','story.php','photo','photo.php','photos','hashtag',
         'watch','reel','reels','groups','events','pages','people','messages','notifications','marketplace','gaming',
         'stories','share','sharer','sharer.php','login','help','policies','privacy','settings','search','friends',
@@ -210,7 +214,12 @@ public class FacebookAutomation
 
       const groups = new Map();
       for (const link of links) {
-        if (!idOfLink.get(link)) continue;
+        const linkId = idOfLink.get(link);
+        if (!linkId) continue;
+        if (onlyNew) {
+          const done = link.closest('[data-fbm-comment]');
+          if (done && done.getAttribute('data-fbm-comment') === linkId.id) continue;
+        }
         const box = containerOf(link);
         if (!groups.has(box.el)) groups.set(box.el, { article: box.article, links: [] });
         groups.get(box.el).links.push(link);
@@ -1145,9 +1154,13 @@ public class FacebookAutomation
                 ?? (inReelViewer && postId != videoId && !postId.StartsWith("pfbid", StringComparison.Ordinal) ? postId : null);
             var ownIds = new HashSet<string?> { null, postId, stored?.VideoId, videoId };
             var acceptedReelPost = false;
+            var firstRead = true;
             async Task<List<RawComment>> ReadOwnCommentsAsync()
             {
-                var all = await ReadCommentsAsync(page);
+                // After the first read, only the comments not read yet (seen keeps the others). A page that does not
+                // answer within the limit is stuck (e.g. out of memory): the scan stops with what it has.
+                var all = await ReadCommentsAsync(page, onlyNew: !firstRead).WaitAsync(PageReadLimit);
+                firstRead = false;
                 storyId ??= all.Any(c => c.PostId == postId)
                     ? postId
                     : all.Select(c => c.PostId).FirstOrDefault(id => id is not null);
@@ -1227,6 +1240,7 @@ public class FacebookAutomation
             }
 
             var started = DateTime.UtcNow;
+            var pageStuck = false;
             var stalls = 0;
             var nothingToLoad = 0;
             var rounds = 0;
@@ -1286,7 +1300,19 @@ public class FacebookAutomation
                 }
 
                 Say($"round {rounds}: {seen.Count} comments, reading");
-                if (AddSeen(await ReadOwnCommentsAsync()) > 0)
+                int added;
+                try
+                {
+                    added = AddSeen(await ReadOwnCommentsAsync());
+                }
+                catch (TimeoutException)
+                {
+                    stop = $"the page stopped answering ({PageReadLimit.TotalSeconds:0}s for one read; {MemoryInfo.Describe()}); stopped with what was loaded";
+                    pageStuck = true;
+                    break;
+                }
+
+                if (added > 0)
                 {
                     stalls = 0;
                     if (rounds % 10 == 0)
@@ -1330,7 +1356,17 @@ public class FacebookAutomation
             if (unknown.Count > 0)
             {
                 await times.SettleAsync(TimeSpan.FromSeconds(3));
-                await times.ReadPageAsync(page, unknown.Where(id => times.Of(id) is null).ToList());
+                if (!pageStuck)
+                {
+                    try
+                    {
+                        await times.ReadPageAsync(page, unknown.Where(id => times.Of(id) is null).ToList()).WaitAsync(PageReadLimit);
+                    }
+                    catch (TimeoutException)
+                    {
+                        notes.Add("The page's data was not read for exact times (the page did not answer)");
+                    }
+                }
             }
 
             var storedById = new Dictionary<string, ScannedComment>(StringComparer.Ordinal);
@@ -1399,7 +1435,7 @@ public class FacebookAutomation
             _logger.LogInformation("✅ Scanned {Count} comments on post {PostId} ({Mode}, {New} new to the caller, {Seconds:0.0}s): {Stop}",
                 result.Count, postId, options.Mode, newToCaller, elapsed, stop);
 
-            if (result.Count == 0)
+            if (result.Count == 0 && !pageStuck)
             {
                 if (!notes.Any(n => n.StartsWith(NoCommentsVisible, StringComparison.Ordinal)))
                 {
@@ -2395,9 +2431,9 @@ public class FacebookAutomation
         }
     }
 
-    private async Task<List<RawComment>> ReadCommentsAsync(IPage page)
+    private async Task<List<RawComment>> ReadCommentsAsync(IPage page, bool onlyNew = false)
     {
-        var json = await page.EvaluateAsync<JsonElement>(ReadCommentsScript);
+        var json = await page.EvaluateAsync<JsonElement>(ReadCommentsScript, onlyNew);
         var comments = new List<RawComment>();
         foreach (var item in json.EnumerateArray())
         {
