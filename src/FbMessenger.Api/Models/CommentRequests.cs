@@ -29,7 +29,7 @@ public class ScanCommentsRequest
     /// <summary>Any form accepted by the reply's postId (ID from GET /api/Posts, reel/video ID, URL, ...).</summary>
     public string PostId { get; set; } = string.Empty;
 
-    /// <summary>Stop after this many comments (1-500).</summary>
+    /// <summary>Stop after this many comments (1-3000). A post with hundreds of comments takes several minutes.</summary>
     public int MaxComments { get; set; } = 100;
 
     /// <summary>Also open collapsed reply threads, so people who only replied to a comment are found too.</summary>

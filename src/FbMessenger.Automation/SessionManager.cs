@@ -75,6 +75,44 @@ public class SessionManager
     public SemaphoreSlim ProfileGate { get; } = new(1, 1);
 
     /// <summary>
+    /// The page of the browser job that is running right now (a send, a reply, a scan), or null when none is. Lets
+    /// GET /api/session/screenshot show what a running job's browser shows, which a second browser cannot do:
+    /// only one browser can use the profile at a time.
+    /// </summary>
+    public IPage? LivePage { get; set; }
+
+    /// <summary>
+    /// A screenshot of Facebook in the saved profile with no job or login running: opens the profile headlessly, loads
+    /// Facebook's home page (never requires a login: a login screen is a valid answer) and captures it. The caller
+    /// must hold <see cref="ProfileGate"/>. Returns the PNG, the URL it ended on and whether a Facebook login is saved.
+    /// </summary>
+    public async Task<(byte[] Png, string Url, bool LoggedIn)> CaptureIdleScreenshotAsync(IPlaywright playwright)
+    {
+        var context = await LaunchAsync(playwright, headless: true);
+        try
+        {
+            var page = await GetPageAsync(context);
+            try
+            {
+                await page.GotoAsync(FacebookHome, new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 30000 });
+                await page.WaitForTimeoutAsync(3000);
+            }
+            catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+            {
+                // Whatever the browser shows is still the answer ("net::ERR..." pages included).
+                _logger.LogWarning("Screenshot: Facebook did not finish loading: {Error}", ex.Message.Split('\n')[0]);
+            }
+
+            var loggedIn = await HasSessionCookiesAsync(context) && !IsLoginOrChallenge(page.Url);
+            return (await page.ScreenshotAsync(new() { Timeout = 15000 }), page.Url, loggedIn);
+        }
+        finally
+        {
+            await context.CloseAsync();
+        }
+    }
+
+    /// <summary>
     /// Returns a browser context logged in to Facebook. Uses the saved profile headlessly.
     /// Without a valid login it opens a visible window when a display exists; otherwise it throws
     /// <see cref="NotLoggedInException"/>. The caller must hold <see cref="ProfileGate"/> and close the context.

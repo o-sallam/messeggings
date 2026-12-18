@@ -18,11 +18,13 @@ public class SessionController : ControllerBase
 {
     private readonly LoginService _login;
     private readonly SessionManager _session;
+    private readonly StateStorage _storage;
 
-    public SessionController(LoginService login, SessionManager session)
+    public SessionController(LoginService login, SessionManager session, StateStorage storage)
     {
         _login = login;
         _session = session;
+        _storage = storage;
     }
 
     /// <summary>Current login status (no browser is launched).</summary>
@@ -85,18 +87,94 @@ public class SessionController : ControllerBase
         return Run(() => _login.ClickAsync(request.Text));
     }
 
-    /// <summary>Screenshot of the login browser, to see a challenge the API doesn't recognize.</summary>
+    /// <summary>
+    /// Always a screenshot of what the browser shows, to know the state, with or without a login in progress.
+    /// X-Screenshot-Source says where it comes from: "login" (the login browser), "job" (the browser of the job that
+    /// is running now), "idle-browser" (no job: the saved profile was opened on Facebook's home page just now) or
+    /// "latest-saved" (the browser was not reachable: the newest saved screenshot). X-Screenshot-Url is the page shown.
+    /// </summary>
     [HttpGet("screenshot")]
     [ProducesResponseType(typeof(FileContentResult), StatusCodes.Status200OK, "image/png")]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     public async Task<IActionResult> Screenshot()
     {
-        if (!_login.IsActive)
+        var problems = new List<string>();
+
+        if (_login.IsActive)
         {
-            return NotFound(new { error = "No login is in progress." });
+            try
+            {
+                return Image(await _login.ScreenshotAsync(), "login", null);
+            }
+            catch (Exception ex) when (ex is PlaywrightException or InvalidOperationException or TimeoutException)
+            {
+                problems.Add($"login browser: {ex.Message.Split('\n')[0]}");
+            }
         }
 
-        return File(await _login.ScreenshotAsync(), "image/png");
+        if (_session.LivePage is { } live)
+        {
+            try
+            {
+                return Image(await live.ScreenshotAsync(new() { Timeout = 15000 }), "job", live.Url);
+            }
+            catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+            {
+                problems.Add($"running job's browser: {ex.Message.Split('\n')[0]}");
+            }
+        }
+        else if (!_login.IsActive && await _session.ProfileGate.WaitAsync(TimeSpan.FromSeconds(3)))
+        {
+            try
+            {
+                using var playwright = await Playwright.CreateAsync();
+                var (png, url, loggedIn) = await _session.CaptureIdleScreenshotAsync(playwright);
+                Response.Headers["X-Logged-In"] = loggedIn ? "true" : "false";
+                return Image(png, "idle-browser", url);
+            }
+            catch (Exception ex) when (ex is PlaywrightException or TimeoutException or InvalidOperationException)
+            {
+                problems.Add($"idle browser: {ex.Message.Split('\n')[0]}");
+            }
+            finally
+            {
+                _session.ProfileGate.Release();
+            }
+        }
+        else if (!_login.IsActive)
+        {
+            problems.Add("the browser profile is busy");
+        }
+
+        // The live browser could not be shown: the newest saved screenshot is the best answer left.
+        try
+        {
+            if ((await _storage.Screenshots.ListAsync()).FirstOrDefault() is { } latest &&
+                await _storage.Screenshots.GetAsync(latest.Name) is { } saved)
+            {
+                Response.Headers["X-Screenshot-Saved"] = latest.Name;
+                return Image(saved, "latest-saved", latest.Url);
+            }
+        }
+        catch (Exception ex) when (ex is Npgsql.NpgsqlException or InvalidOperationException)
+        {
+            problems.Add($"saved screenshots: {ex.Message.Split('\n')[0]}");
+        }
+
+        return StatusCode(StatusCodes.Status503ServiceUnavailable,
+            new { error = "No screenshot could be taken: " + string.Join("; ", problems) });
+    }
+
+    private FileContentResult Image(byte[] png, string source, string? url)
+    {
+        Response.Headers["X-Screenshot-Source"] = source;
+        if (!string.IsNullOrEmpty(url))
+        {
+            Response.Headers["X-Screenshot-Url"] = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.AbsoluteUri : "(unreadable)";
+        }
+
+        Response.Headers["Cache-Control"] = "no-store";
+        return File(png, "image/png");
     }
 
     /// <summary>

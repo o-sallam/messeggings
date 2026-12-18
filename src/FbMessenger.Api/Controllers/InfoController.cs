@@ -13,10 +13,22 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.6.3";
+    public const string Version = "1.7.0";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.7.0",
+            date = "2026-12-18",
+            changes = new[]
+            {
+                "GET /api/session/screenshot always returns a screenshot, with or without a login in progress (it used to answer 404 \"No login is in progress\"). X-Screenshot-Source tells where it comes from: login (the login browser), job (the browser of the job running now), idle-browser (no job: the saved profile is opened on Facebook's home page), latest-saved (the browser could not be reached: the newest saved screenshot). X-Screenshot-Url is the page shown; X-Logged-In says if the idle browser is logged in.",
+                "Fixed: a comment scan of a post with many comments (a reel with ~700) stopped early and left hundreds out. Comments are now accumulated over the loading rounds (a read no longer replaces the earlier ones, so comments Facebook unmounts while scrolling are kept), loading goes on for up to 400 rounds / 12 minutes and gives up only after 5 rounds with nothing new, and comments are switched from \"Most relevant\" to \"All comments\" first.",
+                "maxComments / maxCommentsPerPost go up to 3000 (were 500).",
+                "A comment scan's notes now say how many comments were read next to the count Facebook shows (Facebook's count includes replies: use includeReplies to read those too)."
+            }
+        },
         new
         {
             version = "1.6.3",

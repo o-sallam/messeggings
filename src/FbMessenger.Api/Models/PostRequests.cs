@@ -11,7 +11,7 @@ public class ScanPostsRequest
     /// <summary>Also open each post and read its comments (their authors become allowed message recipients).</summary>
     public bool IncludeComments { get; set; }
 
-    /// <summary>With includeComments: stop after this many comments per post (1-500).</summary>
+    /// <summary>With includeComments: stop after this many comments per post (1-3000).</summary>
     public int MaxCommentsPerPost { get; set; } = 50;
 
     /// <summary>With includeComments: also open collapsed reply threads.</summary>

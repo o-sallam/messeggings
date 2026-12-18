@@ -119,6 +119,11 @@ public class FacebookAutomation
         "div[data-lexical-editor='true']";
 
     private const int MaxMoreCommentsClicks = 20;
+    // A comment scan keeps loading until the post's comments are all shown, up to these limits.
+    private const int MaxCommentScanRounds = 400;
+    private const int MaxCommentScanStalls = 5;
+    private static readonly TimeSpan MaxCommentScanTime = TimeSpan.FromMinutes(12);
+    private const int MaxCommentsLimit = 3000;
     private const int MaxProfileLookupsPerScan = 15;
     private const int MaxFeedScrolls = 30;
 
@@ -939,7 +944,7 @@ public class FacebookAutomation
         string pageId, string postId, int maxComments = 100, bool includeReplies = false, int timeoutSec = 60)
     {
         timeoutSec = Math.Clamp(timeoutSec, 10, 120);
-        maxComments = Math.Clamp(maxComments, 1, 500);
+        maxComments = Math.Clamp(maxComments, 1, MaxCommentsLimit);
         pageId = FacebookIds.PageId(pageId);
         postId = FacebookIds.PostId(pageId, postId);
 
@@ -962,7 +967,7 @@ public class FacebookAutomation
     {
         timeoutSec = Math.Clamp(timeoutSec, 10, 120);
         maxPosts = Math.Clamp(maxPosts, 1, 50);
-        maxCommentsPerPost = Math.Clamp(maxCommentsPerPost, 1, 500);
+        maxCommentsPerPost = Math.Clamp(maxCommentsPerPost, 1, MaxCommentsLimit);
         pageId = FacebookIds.PageId(pageId);
 
         _logger.LogInformation("Reading up to {Max} posts of page {PageId}", maxPosts, pageId);
@@ -1094,11 +1099,36 @@ public class FacebookAutomation
             return own;
         }
 
-        var comments = await ReadOwnCommentsAsync();
-        for (var round = 0; round < MaxMoreCommentsClicks && comments.Count < maxComments; round++)
+        // Facebook's default order ("Most relevant") hides comments it ranks low; "All comments" shows every one.
+        await TryShowAllCommentsAsync(page, notes);
+
+        // The comments seen so far, in the order first seen. A round's read replaces nothing: the comments panel may
+        // unmount the ones scrolled out of view, and a read that only counted what is in the page now would lose them.
+        var seen = new Dictionary<string, RawComment>();
+        int AddSeen(IEnumerable<RawComment> read)
         {
-            if (!await LoadMoreCommentsAsync(page, includeReplies))
+            var added = 0;
+            foreach (var c in read)
             {
+                if (seen.TryAdd(c.CommentId, c))
+                {
+                    added++;
+                }
+            }
+
+            return added;
+        }
+
+        AddSeen(await ReadOwnCommentsAsync());
+        var expected = await ExpectedCommentCountAsync(page);
+        var started = DateTime.UtcNow;
+        var stalls = 0;
+        var rounds = 0;
+        for (; rounds < MaxCommentScanRounds && seen.Count < maxComments; rounds++)
+        {
+            if (DateTime.UtcNow - started > MaxCommentScanTime)
+            {
+                notes.Add($"Stopped loading after {MaxCommentScanTime.TotalMinutes:0} minutes with {seen.Count} comments");
                 break;
             }
 
@@ -1108,22 +1138,48 @@ public class FacebookAutomation
                 break;
             }
 
-            var before = comments.Count;
-            comments = await ReadOwnCommentsAsync();
-            if (comments.Count <= before && !await LoadedMoreAfterWaitAsync())
+            var loaded = await LoadMoreCommentsAsync(page, includeReplies);
+            if (!loaded)
+            {
+                // Nothing to click and the panel did not scroll: maybe the next comments are still on their way.
+                await Human.PauseAsync(2000, 3000);
+            }
+
+            if (inReelViewer && VideoIdOf(page.Url) != videoId)
+            {
+                notes.Add($"The reel viewer moved on to {page.Url}; stopped loading comments");
+                break;
+            }
+
+            var added = AddSeen(await ReadOwnCommentsAsync());
+            if (added > 0)
+            {
+                stalls = 0;
+                if (rounds % 10 == 0)
+                {
+                    _logger.LogInformation("Loading comments of post {PostId}: {Count} so far (round {Round})", postId, seen.Count, rounds);
+                }
+
+                continue;
+            }
+
+            if (expected is { } total && seen.Count >= total)
             {
                 break;
             }
+
+            if (++stalls >= MaxCommentScanStalls)
+            {
+                break;
+            }
+
+            await Human.PauseAsync(1500, 2500);
         }
 
-        // Comments can take a moment to render after a click or a scroll: one more look before giving up.
-        async Task<bool> LoadedMoreAfterWaitAsync()
-        {
-            var count = comments.Count;
-            await Human.PauseAsync(1500, 2500);
-            comments = await ReadOwnCommentsAsync();
-            return comments.Count > count;
-        }
+        var comments = seen.Values.ToList();
+        notes.Add(expected is { } n
+            ? $"Read {comments.Count} comments after {rounds} loads; Facebook says {n} (replies count in that number{(includeReplies ? "" : "; includeReplies is off")})"
+            : $"Read {comments.Count} comments after {rounds} loads");
 
         var result = new List<ScannedComment>();
         foreach (var raw in comments.Take(maxComments))
@@ -1154,6 +1210,102 @@ public class FacebookAutomation
         }
 
         return new CommentScanResult(result, storyId, openedUrl, notes);
+    }
+
+    // The comments sort control ("Most relevant" is Facebook's default and hides comments it ranks low) and the entry
+    // of its menu that shows every comment.
+    private static readonly Regex CommentSortName =
+        new(@"^\s*(most relevant|top comments|newest|oldest|الأكثر صلة|الأحدث|الأقدم|الأكثر ملاءمة|التعليقات الأبرز)\s*$",
+            RegexOptions.IgnoreCase);
+
+    private static readonly Regex AllCommentsName =
+        new(@"^\s*(all comments|كل التعليقات|جميع التعليقات|عرض كل التعليقات)", RegexOptions.IgnoreCase);
+
+    /// <summary>
+    /// Switches the comments' order from "Most relevant" to "All comments", which shows the comments Facebook would
+    /// otherwise hide. Best effort: when the control or the entry is not found, the scan goes on with what is shown.
+    /// </summary>
+    private async Task TryShowAllCommentsAsync(IPage page, List<string> notes)
+    {
+        try
+        {
+            var sort = await FirstOnScreenAsync(page,
+                page.GetByRole(AriaRole.Button, new() { NameRegex = CommentSortName })
+                    .Or(page.GetByRole(AriaRole.Combobox, new() { NameRegex = CommentSortName })));
+            if (sort is null)
+            {
+                var already = page.GetByRole(AriaRole.Button, new() { NameRegex = AllCommentsName });
+                notes.Add(await already.CountAsync() > 0
+                    ? "Comments are already shown as 'All comments'"
+                    : "No comment order control found (comments are read in the order shown)");
+                return;
+            }
+
+            var current = (await sort.InnerTextAsync(new() { Timeout = 3000 })).Trim();
+            await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+            await sort.ClickAsync(new() { Timeout = 5000 });
+
+            var entry = page.GetByRole(AriaRole.Menuitem, new() { NameRegex = AllCommentsName })
+                .Or(page.GetByRole(AriaRole.Menuitemradio, new() { NameRegex = AllCommentsName }))
+                .Or(page.GetByRole(AriaRole.Option, new() { NameRegex = AllCommentsName }));
+            var item = await FirstOnScreenAsync(page, entry);
+            if (item is null)
+            {
+                await page.Keyboard.PressAsync("Escape");
+                notes.Add($"Comment order '{current}': the 'All comments' entry was not found");
+                return;
+            }
+
+            await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+            await item.ClickAsync(new() { Timeout = 5000 });
+            await Human.PauseAsync(2000, 3500); // the comments reload in the new order
+            notes.Add($"Comment order changed from '{current}' to 'All comments'");
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+        {
+            notes.Add($"Comment order not changed: {ex.Message.Split('\n')[0]}");
+            try
+            {
+                await page.Keyboard.PressAsync("Escape");
+            }
+            catch (PlaywrightException)
+            {
+                // The menu was not open: nothing to close.
+            }
+        }
+    }
+
+    // The comment count Facebook shows on a post or reel: "12 comments", "Comment, 182 comments", "1.2K comments".
+    private const string ExpectedCountScript = @"() => {
+      const digits = t => t.replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+      const re = /([\d٠-٩][\d٠-٩.,]*)\s*([KkMm]?)\s*(comments?|تعليقات|تعليقًا|تعليق)\s*$/i;
+      let best = null;
+      for (const e of document.querySelectorAll('[role=button],[role=link],a[href],span')) {
+        const r = e.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0) || r.left < 0 || r.top < 0 || r.left > innerWidth || r.top > innerHeight) continue;
+        const text = (e.getAttribute('aria-label') || e.innerText || '').trim();
+        if (text.length > 60) continue;
+        const m = digits(text).match(re);
+        if (!m) continue;
+        let n = parseFloat(m[1].replace(/,/g, ''));
+        if (!isFinite(n)) continue;
+        if (/k/i.test(m[2])) n *= 1000; else if (/m/i.test(m[2])) n *= 1000000;
+        best = Math.max(best || 0, Math.round(n));
+      }
+      return best;
+    }";
+
+    /// <summary>How many comments Facebook says the open post has (replies included), or null when it shows no count.</summary>
+    private static async Task<int?> ExpectedCommentCountAsync(IPage page)
+    {
+        try
+        {
+            return await page.EvaluateAsync<int?>(ExpectedCountScript);
+        }
+        catch (PlaywrightException)
+        {
+            return null;
+        }
     }
 
     /// <summary>The post's type as a comment scan saved it (a reel can look like a plain post in the feed).</summary>
@@ -1475,6 +1627,7 @@ public class FacebookAutomation
             using var playwright = await Playwright.CreateAsync();
             var context = await _sessionManager.OpenAuthenticatedContextAsync(playwright);
             var page = await GetPageAsync(context);
+            _sessionManager.LivePage = page;
 
             try
             {
@@ -1504,6 +1657,7 @@ public class FacebookAutomation
             }
             finally
             {
+                _sessionManager.LivePage = null;
                 await context.CloseAsync();
 
                 // With a database, the used login is saved there now and then (never throws).
