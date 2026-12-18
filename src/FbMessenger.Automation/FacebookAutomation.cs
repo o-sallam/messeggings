@@ -126,6 +126,7 @@ public class FacebookAutomation
     private const int MaxCommentsLimit = 3000;
     private static readonly TimeSpan PageReadLimit = TimeSpan.FromSeconds(45);
     private const int MaxProfileLookupsPerScan = 15;
+    private static readonly TimeSpan MaxLookupTimePerScan = TimeSpan.FromSeconds(90);
     private const int MaxFeedScrolls = 30;
 
     // Reads the comments rendered on a post page. Each link whose URL carries comment_id (and reply_comment_id for
@@ -1006,8 +1007,8 @@ public class FacebookAutomation
             postId, pageId, options.Mode, options.NewestFirst, options.KnownCommentIds?.Count ?? 0);
 
         return await WithBrowserAsync(pageId, (context, page) => ScanPostCommentsAsync(
-            context, page, pageId, postId, maxComments, includeReplies, timeoutSec, new LookupBudget(MaxProfileLookupsPerScan),
-            options));
+            context, page, pageId, postId, maxComments, includeReplies, timeoutSec,
+            new LookupBudget(MaxProfileLookupsPerScan, MaxLookupTimePerScan), options));
     }
 
     /// <summary>
@@ -1076,7 +1077,7 @@ public class FacebookAutomation
             }
 
             var items = new List<PostScanItem>();
-            var budget = new LookupBudget(MaxProfileLookupsPerScan);
+            var budget = new LookupBudget(MaxProfileLookupsPerScan, MaxLookupTimePerScan);
             foreach (var post in posts)
             {
                 if (!includeComments)
@@ -1386,6 +1387,25 @@ public class FacebookAutomation
                 storedById.TryAdd(c.CommentId, c);
             }
 
+            // Profile look-ups open profile pages. The post's page (a reel's panel with hundreds of comments is large)
+            // is left first and the look-ups use that same tab: a second tab next to it ran the container out of memory.
+            var needsLookup = comments.Any(raw => raw.Author.UserId is null && !knownIds.Contains(raw.CommentId) &&
+                                                  !(storedById.TryGetValue(raw.CommentId, out var o) && o.Author.UserId is not null));
+            IPage? lookupPage = null;
+            if (needsLookup && comments.Count > 0)
+            {
+                try
+                {
+                    await page.GotoAsync("about:blank", new() { Timeout = 15000 });
+                    lookupPage = page;
+                }
+                catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+                {
+                    notes.Add("Profile look-ups skipped: the post's page could not be left");
+                    budget = new LookupBudget(0);
+                }
+            }
+
             var result = new List<ScannedComment>();
             var toRecord = new List<(CommentAuthor Author, string PostId, string CommentId)>();
             foreach (var raw in comments)
@@ -1404,7 +1424,7 @@ public class FacebookAutomation
                 else
                 {
                     // Profile lookups open pages, so a scan does only a few; the rest keep their username.
-                    author = await CompleteAuthorAsync(context, raw.Author, raw.ProfilePath, budget);
+                    author = await CompleteAuthorAsync(context, raw.Author, raw.ProfilePath, budget, lookupPage);
                 }
 
                 var byPage = IsPage(author, pageId);
@@ -1415,6 +1435,18 @@ public class FacebookAutomation
 
                 result.Add(new ScannedComment(raw.CommentId, raw.ParentCommentId, author, raw.Text, byPage, raw.Age,
                     times.Of(raw.CommentId) ?? old?.CreatedAtUtc));
+            }
+
+            if (lookupPage is not null)
+            {
+                try
+                {
+                    await lookupPage.GotoAsync("about:blank", new() { Timeout = 15000 }); // free the last profile page
+                }
+                catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+                {
+                    // The browser is closed after the job anyway.
+                }
             }
 
             // One save for all the new commenters (each save writes the whole list to the database), and the post's
@@ -2620,7 +2652,7 @@ public class FacebookAutomation
     /// commenters list, or from the profile page in a second tab) while the budget allows.
     /// </summary>
     private async Task<CommentAuthor> CompleteAuthorAsync(
-        IBrowserContext context, CommentAuthor author, string? profilePath, LookupBudget budget)
+        IBrowserContext context, CommentAuthor author, string? profilePath, LookupBudget budget, IPage? inPage = null)
     {
         if (author.UserId is not null)
         {
@@ -2633,7 +2665,7 @@ public class FacebookAutomation
             var path = author.Username is not null ? "/" + Uri.EscapeDataString(author.Username) : profilePath;
             if (path is not null)
             {
-                userId = await LookUpUserIdAsync(context, path);
+                userId = await LookUpUserIdAsync(context, path, inPage);
             }
         }
 
@@ -2645,14 +2677,14 @@ public class FacebookAutomation
     /// "fb://profile/{id}", else the first "userID" in the page data. The logged-in account's own ID and the page it
     /// acts as are skipped. Returns null when neither is found.
     /// </summary>
-    private async Task<string?> LookUpUserIdAsync(IBrowserContext context, string path)
+    private async Task<string?> LookUpUserIdAsync(IBrowserContext context, string path, IPage? inPage = null)
     {
         var self = new[] { await GetCookieValueAsync(context, "c_user"), await GetCookieValueAsync(context, "i_user") };
-        var tab = await context.NewPageAsync();
+        var tab = inPage ?? await context.NewPageAsync();
         try
         {
             await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
-            await tab.GotoAsync($"{FacebookHome}{path}", new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 30000 });
+            await tab.GotoAsync($"{FacebookHome}{path}", new() { WaitUntil = WaitUntilState.DOMContentLoaded, Timeout = 20000 });
             var html = await tab.ContentAsync();
 
             foreach (var pattern in new[] { @"fb://profile/(\d+)", @"""userID"":""(\d+)""" })
@@ -2675,7 +2707,10 @@ public class FacebookAutomation
         }
         finally
         {
-            await tab.CloseAsync();
+            if (inPage is null)
+            {
+                await tab.CloseAsync();
+            }
         }
     }
 
@@ -2708,11 +2743,18 @@ public class FacebookAutomation
         string? Age = null);
 
     /// <summary>How many profile pages a job may still open to look up numeric IDs.</summary>
-    private sealed class LookupBudget(int remaining)
+    /// <summary>
+    /// How many profile pages a job may still open to look up numeric IDs, and for how long in all (the clock starts at
+    /// the first look-up): a slow look-up must not hold the queue for minutes.
+    /// </summary>
+    private sealed class LookupBudget(int remaining, TimeSpan? maxTime = null)
     {
+        private DateTime? _deadline;
+
         public bool TryTake()
         {
-            if (remaining <= 0)
+            _deadline ??= maxTime is { } max ? DateTime.UtcNow + max : null;
+            if (remaining <= 0 || DateTime.UtcNow > _deadline)
             {
                 return false;
             }
