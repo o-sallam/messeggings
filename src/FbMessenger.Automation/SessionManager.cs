@@ -37,6 +37,11 @@ public class SessionManager
 
     private readonly ILogger<SessionManager> _logger;
     private DateTime _lastProfileSaveUtc = DateTime.MinValue;
+
+    // When Facebook last confirmed the login by loading its home page. Within VerifiedFor, a job skips that check
+    // (5-8 s) and goes straight to its page; a job that lands on a login screen forgets it (ForgetVerification).
+    private static readonly TimeSpan VerifiedFor = TimeSpan.FromMinutes(10);
+    private DateTime _verifiedUtc = DateTime.MinValue;
     private bool _profileUsed;
     private string? _account;
 
@@ -125,8 +130,16 @@ public class SessionManager
         var context = await LaunchAsync(playwright, _headless);
         try
         {
+            if (DateTime.UtcNow - _verifiedUtc < VerifiedFor && await HasSessionCookiesAsync(context))
+            {
+                // Confirmed a moment ago: the job's own page will show if Facebook asks to log in again.
+                await MarkSessionUsedAsync(context);
+                return context;
+            }
+
             if (await IsLoggedInAsync(context))
             {
+                _verifiedUtc = DateTime.UtcNow;
                 _logger.LogInformation("✅ Saved Facebook session is valid");
                 await MarkSessionUsedAsync(context);
                 return context;
@@ -173,7 +186,12 @@ public class SessionManager
             var loggedIn = await IsLoggedInAsync(context);
             if (loggedIn)
             {
+                _verifiedUtc = DateTime.UtcNow;
                 await MarkSessionUsedAsync(context);
+            }
+            else
+            {
+                ForgetVerification();
             }
 
             var cookies = await context.CookiesAsync(new[] { FacebookHome });
@@ -198,12 +216,16 @@ public class SessionManager
 
         _profileUsed = false;
         _account = null;
+        ForgetVerification();
         if (Directory.Exists(UserDataDir))
         {
             Directory.Delete(UserDataDir, recursive: true);
             _logger.LogInformation("Deleted Facebook profile {Dir}", UserDataDir);
         }
     }
+
+    /// <summary>The next job checks the login on Facebook's home page again (a job met a login screen).</summary>
+    public void ForgetVerification() => _verifiedUtc = DateTime.MinValue;
 
     /// <summary>
     /// Records that the profile holds a working Facebook login (checked by the caller), so it is saved to the

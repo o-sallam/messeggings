@@ -35,6 +35,21 @@ public class CommentJobResponse
     public string? PageUrl { get; set; }
     public IReadOnlyList<string>? Notes { get; set; }
 
+    /// <summary>Scan jobs: "incremental" or "full".</summary>
+    public string? Mode { get; set; }
+
+    /// <summary>Scan jobs: comments loaded so far (updated while the job runs; final when it is done).</summary>
+    public int? LoadedCount { get; set; }
+
+    /// <summary>Scan jobs: the post's comment count as Facebook shows it (replies included); null when not exact or not shown.</summary>
+    public int? ExpectedCount { get; set; }
+
+    /// <summary>
+    /// Full scans, when done: true when the end of the comments was reached; false when stopped by maxComments, the
+    /// time limit or a stalled load. Null for incremental scans and while running.
+    /// </summary>
+    public bool? Complete { get; set; }
+
     public DateTime CreatedAtUtc { get; set; }
     public DateTime? CompletedAtUtc { get; set; }
 
@@ -61,6 +76,13 @@ public class CommentJobResponse
                 response.Type = CommentJobType.Scan;
                 response.PageId = scan.PageId;
                 response.PostId = scan.PostId;
+                response.Mode = scan.Mode ?? "incremental";
+                if (job.Progress is CommentScanProgress progress)
+                {
+                    response.LoadedCount = progress.LoadedCount;
+                    response.ExpectedCount = progress.ExpectedCount;
+                }
+
                 break;
         }
 
@@ -71,6 +93,9 @@ public class CommentJobResponse
                 response.CommentText = reply.CommentText;
                 break;
             case CommentScanResult scan:
+                response.LoadedCount = scan.Comments.Count;
+                response.ExpectedCount = scan.ExpectedCount;
+                response.Complete = scan.Complete;
                 response.Comments = scan.Comments;
                 response.StoryId = scan.StoryId;
                 response.PageUrl = scan.PageUrl;

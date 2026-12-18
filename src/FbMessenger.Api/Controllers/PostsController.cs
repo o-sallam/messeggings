@@ -36,9 +36,26 @@ public class PostsController : ControllerBase
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     public ActionResult<PostJobResponse> Scan([FromBody] ScanPostsRequest request)
     {
+        var known = new List<string>();
         try
         {
             request.PageId = _automation.ResolvePageId(request.PageId);
+            if (request.KnownPostIds is { Count: > 5000 })
+            {
+                throw new ArgumentException($"knownPostIds: at most 5000 IDs (got {request.KnownPostIds.Count})");
+            }
+
+            foreach (var id in request.KnownPostIds ?? new List<string>())
+            {
+                try
+                {
+                    known.Add(FacebookIds.PostId(request.PageId, id));
+                }
+                catch (ArgumentException ex)
+                {
+                    throw new ArgumentException($"knownPostIds: \"{id}\": {ex.Message}");
+                }
+            }
         }
         catch (ArgumentException ex)
         {
@@ -47,7 +64,8 @@ public class PostsController : ControllerBase
 
         var job = _queue.Enqueue(JobKind.PostScan, request, async () =>
             await _automation.ScanPostsAsync(request.PageId, request.MaxPosts, request.IncludeComments,
-                request.MaxCommentsPerPost, request.IncludeReplies, request.TimeoutSeconds, request.IncludeReels));
+                request.MaxCommentsPerPost, request.IncludeReplies, request.TimeoutSeconds, request.IncludeReels,
+                known.Distinct().ToList()));
         _logger.LogInformation("Queued posts scan job {JobId} for page {PageId}", job.Id, request.PageId);
 
         return AcceptedAtAction(nameof(GetJob), new { jobId = job.Id }, PostJobResponse.From(job));

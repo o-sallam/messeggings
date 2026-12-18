@@ -215,7 +215,15 @@ The worker opens the post at that comment, checks the comment is there (and not 
 clicks **Reply**, types the text like a person and presses Enter. `\n` makes a new line. It then checks the reply box
 emptied, which means Facebook posted it.
 
-Response `202 Accepted` with a job. Poll `GET /api/Comments/jobs/{jobId}`. When `Done`:
+Response `202 Accepted` with a job. Poll `GET /api/Comments/jobs/{jobId}`.
+
+**Never twice.** A request with the same `pageId`, `commentId` and `message` as a reply job that is `Queued`, `Running`
+or `Done` (jobs are kept in memory 24 hours) returns **that job** (`202`, same `jobId`) instead of queueing a second
+reply, so a retried request cannot post the same reply twice. After a `Failed` job, the same request queues a new
+one. (Private replies have their own rule: one per comment, remembered in the database; a second one fails with
+`already_replied`.)
+
+When `Done`:
 
 ```json
 {
@@ -238,43 +246,89 @@ The commenter is now in the commenters list: send `commenter.userId` as `recipie
 
 ### Scan a post's comments
 
-`POST /api/Comments/scan`
+`POST /api/Comments/scan` reads a post's comments. It only reads: it never types, replies or messages. There are
+two modes; keep them apart:
+
+| | `incremental` (default): monitoring | `full`: manual pull of a post's history |
+|---|---|---|
+| Purpose | find the comments written since the last scan | import the whole list |
+| Order | **Newest** with `newestFirst: true` (else All comments) | **All comments** (never "Most relevant") |
+| Stops | at comments you already have (`knownCommentIds`) | only at the end, `maxComments` or the 12-minute limit |
+| Replies | as `includeReplies` (usually off) | as `includeReplies` (usually on) |
 
 ```json
-{ "pageId": "61597051743674", "postId": "1234567890", "maxComments": 100, "includeReplies": false }
+{ "pageId": "61597051743674", "postId": "1234567890", "mode": "incremental", "maxComments": 100,
+  "includeReplies": false, "newestFirst": true, "knownCommentIds": ["9876543210", "9876543111"] }
+```
+
+```json
+{ "pageId": "61597051743674", "postId": "1234567890", "mode": "full", "maxComments": 3000, "includeReplies": true }
 ```
 
 | Field | Default | Notes |
 |-------|---------|-------|
-| `maxComments` | 100 | 1–500. The scan clicks "View more comments" until it has this many or there are no more. |
+| `mode` | `incremental` | `incremental` or `full` (any case); anything else is `400`. |
+| `maxComments` | 100 | 1–3000. Loading stops at this many. |
 | `includeReplies` | false | Also opens collapsed reply threads, so people who only replied to a comment are found too. |
+| `newestFirst` | false | Incremental only: sets the order to **Newest** («الأحدث»), on posts and in the reel viewer's panel. |
+| `knownCommentIds` | `[]` | Incremental only: numeric IDs (or `{postId}_{commentId}`) of top-level comments you already have, up to 5000, any order. The first batch shown is always read and returned; after that no more comments are loaded once at least `min(3, number of known IDs)` of them are loaded. **Only when the Newest order was really applied** (the order control names it after the switch): otherwise the scan falls back to All comments with no early stop and says so in `notes`, since stopping early in another order would miss the new comments. |
 
-When `Done`, `comments` lists what was read, and every author (except the page) is added to the commenters list.
-The comments are also saved with the post (`GET /api/Posts/{postId}`). `storyId` is the post's own numeric ID,
-`pageUrl` where the comments were read, and `notes` what the browser tried (useful when `comments` is empty):
+A request without the new fields (`mode`, `newestFirst`, `knownCommentIds`) behaves as before: All comments,
+loaded up to `maxComments`.
+
+`GET /api/Comments/jobs/{jobId}` (either mode) has, besides the fields below, these, updated **while the job runs**:
+
+```json
+{ "status": "Running", "mode": "full", "loadedCount": 40, "expectedCount": 182, "complete": null }
+```
+
+| Field | Meaning |
+|-------|---------|
+| `mode` | `incremental` or `full`. |
+| `loadedCount` | Comments loaded so far; final (= the number returned) when `Done`. |
+| `expectedCount` | The post's comment count as Facebook shows it (it includes replies). `null` when not shown or not exact (e.g. "1.2K"). |
+| `complete` | Full scans, when `Done`: `true` = the end of the list was reached; `false` = stopped by `maxComments`, the time limit, or loading stalled. `null` for incremental scans and while running. |
+
+When `Done`, `comments` lists what was read (each `commentId` once), and every author not seen before (except the
+page) is added to the commenters list. The comments are also saved with the post (`GET /api/Posts/{postId}`).
+`storyId` is the post's own numeric ID, `pageUrl` where the comments were read, and `notes` what the browser tried
+and why loading stopped:
 
 ```json
 "comments": [
   { "commentId": "9876543210", "parentCommentId": null,
     "author": { "userId": "100006012242994", "username": null, "name": "Sara Ali" },
-    "text": "سعر المنتج كام؟", "byPage": false },
+    "text": "سعر المنتج كام؟", "byPage": false, "age": "3h", "createdAtUtc": "2026-12-18T09:12:40Z" },
   { "commentId": "9876543299", "parentCommentId": "9876543210",
     "author": { "userId": "61597051743674", "username": null, "name": "My Page" },
-    "text": "Check your inbox", "byPage": true }
+    "text": "Check your inbox", "byPage": true, "age": "2h", "createdAtUtc": null }
 ]
 ```
+
+| Comment field | Meaning |
+|---------------|---------|
+| `commentId` | Numeric, the same in every scan, in both modes, whether the post was asked for by its post ID or its reel ID. |
+| `parentCommentId` | Set for replies: the top-level comment they answer. |
+| `age` | The comment's age exactly as Facebook shows it (`3h`, `2w`, `١ ي`), relative to the time of the scan; `null` if not found. |
+| `createdAtUtc` | Only when Facebook's own data about the comment gives its exact time (the page's data or its GraphQL responses); never worked out from `age`. `null` otherwise. |
 
 ```json
 "storyId": "122244405068355579",
 "pageUrl": "https://www.facebook.com/reel/1648910123599480",
-"notes": ["Opened https://www.facebook.com/reel/1648910123599480", "Clicked 'Comment, 182 comments'"]
+"notes": ["Opened https://www.facebook.com/reel/1648910123599480", "Clicked 'Comment, 182 comments'",
+          "Comment order changed from 'Most relevant' to 'Newest'",
+          "Incremental scan: read 12 comments (2 not in knownCommentIds) after 0 loads; stopped at known comments (3 of the caller's loaded); Facebook shows 182 …; 21.4s in the browser; …"]
 ```
 
-When nothing is found, the last note says what the page showed, for example
+When nothing is found, a note says what the page showed, for example
 `No comments visible; comment links: 0, articles: 0, dialogs: 0; comment controls: button 'Comment' at 820,600`.
 
-Use it to find comments your system has not answered yet, then queue a reply for each. An empty scan also saves a
-screenshot (section 6, "Screenshots").
+**Speed.** Scans run one at a time in the browser queue, so a monitoring round of several posts takes the sum of
+their scans. A scan that finds nothing new is kept short: no comments are loaded past the stop rule, authors of
+comments you (or the service) already have are not looked up again, nothing is saved when nothing changed, and the
+login is checked on Facebook's home page only every 10 minutes (a job that meets a login screen fails with "not
+logged in" and the next one checks again). Messages and public replies go before queued scans: they wait at most for
+the job already running. A full scan may take up to the 12-minute limit; poll it for up to 30 minutes.
 
 ### Commenter IDs and usernames
 
@@ -319,7 +373,8 @@ commenters list. Nothing is posted, so it does not count against the daily cap. 
 | `maxPosts` | 10 | 1–50. The feed and the Reels tab are each scrolled until this many are read or no more load; the newest `maxPosts` of both together are returned, each post once. |
 | `includeReels` | true | Also read the page's Reels tab: reels the feed did not reach are listed, and each reel is tied to its post (see `type`). `false` reads the feed only (faster). |
 | `includeComments` | false | Also read each post's comments. Takes about 20–60 s per post. |
-| `maxCommentsPerPost` | 50 | 1–500. |
+| `maxCommentsPerPost` | 50 | 1–3000. |
+| `knownPostIds` | `[]` | Every ID form (post ID, reel/video ID, pfbid, photo ID) of the newest posts you already have, up to 5000. The feed and the Reels tab stop scrolling once at least `min(3, number of known IDs)` known posts are read, so a pinned post alone does not stop the read. The posts read up to that point are returned (new ones and some known ones). |
 | `includeReplies` | false | Also open collapsed reply threads. |
 
 Poll `GET /api/Posts/jobs/{jobId}` (statuses as for comments). When `Done`:

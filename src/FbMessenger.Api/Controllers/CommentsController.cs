@@ -54,10 +54,22 @@ public class CommentsController : ControllerBase
             return BadRequest(new { error = ex.Message });
         }
 
-        var job = _queue.Enqueue(JobKind.CommentReply, request, async () =>
-            await _automation.ReplyToCommentAsync(
-                request.PageId, request.PostId, request.CommentId, request.Message, request.TimeoutSeconds));
-        _logger.LogInformation("Queued comment reply job {JobId} for comment {CommentId}", job.Id, request.CommentId);
+        // The same reply (page, comment and text) asked again while the first is queued, running or done is that
+        // first job: a retried request never posts a second, identical reply. A failed one may be queued again.
+        var (job, existing) = _queue.EnqueueUnlessSame(JobKind.CommentReply, request,
+            async () => await _automation.ReplyToCommentAsync(
+                request.PageId, request.PostId, request.CommentId, request.Message, request.TimeoutSeconds),
+            sameAs: other => other.Request is ReplyToCommentRequest r && r.PageId == request.PageId &&
+                             r.CommentId == request.CommentId && r.Message == request.Message);
+        if (existing)
+        {
+            _logger.LogInformation("Comment reply to {CommentId} asked again: returning job {JobId} ({State})",
+                request.CommentId, job.Id, job.State);
+        }
+        else
+        {
+            _logger.LogInformation("Queued comment reply job {JobId} for comment {CommentId}", job.Id, request.CommentId);
+        }
 
         return AcceptedAtAction(nameof(GetJob), new { jobId = job.Id }, CommentJobResponse.From(job));
     }
@@ -71,22 +83,78 @@ public class CommentsController : ControllerBase
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     public ActionResult<CommentJobResponse> Scan([FromBody] ScanCommentsRequest request)
     {
+        CommentScanMode mode;
+        List<string> known;
         try
         {
             request.PageId = _automation.ResolvePageId(request.PageId);
             request.PostId = FacebookIds.PostId(request.PageId, request.PostId);
+            mode = ParseMode(request.Mode);
+            request.Mode = mode == CommentScanMode.Full ? "full" : "incremental";
+            known = NormalizeCommentIds(request.KnownCommentIds);
         }
         catch (ArgumentException ex)
         {
             return BadRequest(new { error = ex.Message });
         }
 
+        var progress = new CommentScanProgress();
+        var options = mode == CommentScanMode.Full
+            ? new CommentScanOptions(CommentScanMode.Full, Progress: progress)
+            : new CommentScanOptions(CommentScanMode.Incremental, request.NewestFirst, known, progress);
         var job = _queue.Enqueue(JobKind.CommentScan, request, async () =>
             await _automation.ScanCommentsAsync(
-                request.PageId, request.PostId, request.MaxComments, request.IncludeReplies, request.TimeoutSeconds));
-        _logger.LogInformation("Queued comment scan job {JobId} for post {PostId}", job.Id, request.PostId);
+                request.PageId, request.PostId, request.MaxComments, request.IncludeReplies, request.TimeoutSeconds, options),
+            progress);
+        _logger.LogInformation("Queued comment scan job {JobId} for post {PostId} ({Mode}, {Known} known)",
+            job.Id, request.PostId, request.Mode, known.Count);
 
         return AcceptedAtAction(nameof(GetJob), new { jobId = job.Id }, CommentJobResponse.From(job));
+    }
+
+    private const int MaxKnownIds = 5000;
+
+    private static CommentScanMode ParseMode(string? mode) => mode?.Trim().ToLowerInvariant() switch
+    {
+        null or "" or "incremental" => CommentScanMode.Incremental,
+        "full" => CommentScanMode.Full,
+        _ => throw new ArgumentException($"mode must be \"incremental\" or \"full\" (got \"{mode}\")")
+    };
+
+    /// <summary>The known comment IDs as numeric IDs (any accepted form), each once. Throws ArgumentException.</summary>
+    private static List<string> NormalizeCommentIds(List<string>? ids)
+    {
+        if (ids is null)
+        {
+            return new List<string>();
+        }
+
+        if (ids.Count > MaxKnownIds)
+        {
+            throw new ArgumentException($"knownCommentIds: at most {MaxKnownIds} IDs (got {ids.Count})");
+        }
+
+        var result = new List<string>();
+        var seen = new HashSet<string>();
+        foreach (var id in ids)
+        {
+            string numeric;
+            try
+            {
+                numeric = FacebookIds.CommentId(id);
+            }
+            catch (ArgumentException)
+            {
+                throw new ArgumentException($"knownCommentIds: \"{id}\" is not a comment ID");
+            }
+
+            if (seen.Add(numeric))
+            {
+                result.Add(numeric);
+            }
+        }
+
+        return result;
     }
 
     [HttpGet("jobs/{jobId:guid}")]

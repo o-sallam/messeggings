@@ -24,4 +24,11 @@ public class ScanPostsRequest
     public bool IncludeReels { get; set; } = true;
 
     public int TimeoutSeconds { get; set; } = 60;
+
+    /// <summary>
+    /// Every ID form of the newest posts the caller already has (post ID, reel/video ID, pfbid, photo ID; up to
+    /// 5000). The feed and the Reels tab stop scrolling once min(3, their number) of them are read, so a pinned post
+    /// alone does not stop the read. Known posts read before the stop are returned too.
+    /// </summary>
+    public List<string>? KnownPostIds { get; set; }
 }

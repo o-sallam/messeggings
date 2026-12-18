@@ -13,10 +13,26 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.7.0";
+    public const string Version = "1.8.0";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.8.0",
+            date = "2026-12-18",
+            changes = new[]
+            {
+                "POST /api/Comments/scan takes optional mode (incremental, the default, or full; anything else is 400), newestFirst and knownCommentIds (up to 5000). Incremental with newestFirst sets the Newest order; with knownCommentIds it stops loading once min(3, their number) of them are loaded, only when the Newest order was really applied (else it falls back to All comments with no early stop and says so in notes). Full reads in the All comments order to the end, maxComments or the 12-minute limit. A request without these fields behaves as before.",
+                "GET /api/Comments/jobs/{jobId} has mode, loadedCount (updated while the job runs), expectedCount (the count Facebook shows; null when not exact) and complete (full scans: true when the end was reached).",
+                "Comments have age (as Facebook shows it) and createdAtUtc (only when Facebook's own data gives the exact time).",
+                "POST /api/Posts/scan takes optional knownPostIds: the feed and the Reels tab stop once min(3, their number) known posts are read.",
+                "POST /api/Comments/reply: the same pageId, commentId and message as a queued, running or done reply job returns that job instead of posting a second reply.",
+                "Messages and public replies go before queued scans: they wait at most for the job already running.",
+                "Faster scans: the login is checked on Facebook's home page at most every 10 minutes (a job that meets a login screen fails as not logged in and the next one checks again); no 8-second wait for comments in the reel viewer before its panel is opened; authors of comments already known are not looked up again; nothing is saved when a scan found nothing new; a post with no comments saves at most one comments-empty screenshot per 30 minutes.",
+                "maxComments and maxCommentsPerPost go up to 3000."
+            }
+        },
         new
         {
             version = "1.7.0",

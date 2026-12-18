@@ -36,4 +36,22 @@ public class ScanCommentsRequest
     public bool IncludeReplies { get; set; }
 
     public int TimeoutSeconds { get; set; } = 60;
+
+    /// <summary>
+    /// "incremental" (default): find the comments written since the last scan; with newestFirst and knownCommentIds
+    /// the scan stops loading once it reaches comments the caller already has. "full": read the whole list in the
+    /// "All comments" order, to the end (or maxComments / the 12-minute limit); newestFirst and knownCommentIds are
+    /// ignored. Anything else is a 400.
+    /// </summary>
+    public string? Mode { get; set; }
+
+    /// <summary>Incremental only: set the comments order to "Newest" («الأحدث»), on posts and in the reel viewer.</summary>
+    public bool NewestFirst { get; set; }
+
+    /// <summary>
+    /// Incremental only: IDs of top-level comments the caller already has (up to 5000, any order). Once
+    /// min(3, their number) of them are loaded, no more comments are loaded; only when the Newest order was really
+    /// applied (else the notes say so and the scan goes on without an early stop).
+    /// </summary>
+    public List<string>? KnownCommentIds { get; set; }
 }

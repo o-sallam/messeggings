@@ -17,12 +17,55 @@ public class MessagingOptions
 /// <summary>Who wrote a comment. Facebook shows a numeric ID or a username (vanity URL), sometimes both after a lookup.</summary>
 public sealed record CommentAuthor(string? UserId, string? Username, string? Name);
 
+/// <summary>
+/// A comment read from a post. Age is the comment's age as Facebook shows it ("3h", "2w", "١ ي"). CreatedAtUtc is set
+/// only when Facebook's own data about the comment gives its exact time; it is never worked out from Age.
+/// </summary>
 public sealed record ScannedComment(
     string CommentId,
     string? ParentCommentId,
     CommentAuthor Author,
     string? Text,
-    bool ByPage);
+    bool ByPage,
+    string? Age = null,
+    DateTime? CreatedAtUtc = null);
+
+/// <summary>
+/// Incremental: find the comments written since the last scan (the default; the old behaviour when no other option
+/// is set). Full: read the post's whole list, in the "All comments" order, to the end.
+/// </summary>
+public enum CommentScanMode { Incremental, Full }
+
+/// <summary>A running comment scan's progress, read by GET /api/Comments/jobs/{jobId} while the job runs.</summary>
+public sealed class CommentScanProgress
+{
+    private int _loaded;
+    private int _expected = -1;
+
+    public int LoadedCount
+    {
+        get => Volatile.Read(ref _loaded);
+        set => Volatile.Write(ref _loaded, value);
+    }
+
+    /// <summary>The comment count Facebook shows for the post; null until (or unless) it is read.</summary>
+    public int? ExpectedCount
+    {
+        get => Volatile.Read(ref _expected) is var n and >= 0 ? n : null;
+        set => Volatile.Write(ref _expected, value ?? -1);
+    }
+}
+
+/// <summary>
+/// How to scan. NewestFirst (incremental only) sets the "Newest" order; KnownCommentIds (incremental only) are
+/// top-level comments the caller already has: once min(3, their number) of them are loaded, no more are loaded,
+/// but only when the Newest order was really applied (in another order an early stop would miss new comments).
+/// </summary>
+public sealed record CommentScanOptions(
+    CommentScanMode Mode = CommentScanMode.Incremental,
+    bool NewestFirst = false,
+    IReadOnlyCollection<string>? KnownCommentIds = null,
+    CommentScanProgress? Progress = null);
 
 public sealed record CommentReplyResult(CommentAuthor Commenter, string? CommentText);
 
@@ -35,7 +78,10 @@ public sealed record CommentScanResult(
     IReadOnlyList<ScannedComment> Comments,
     string? StoryId = null,
     string? PageUrl = null,
-    IReadOnlyList<string>? Notes = null);
+    IReadOnlyList<string>? Notes = null,
+    CommentScanMode Mode = CommentScanMode.Incremental,
+    int? ExpectedCount = null,
+    bool? Complete = null);
 
 /// <summary>Thrown when a private message is refused by <see cref="MessagingOptions.OnlyToCommenters"/>.</summary>
 public class MessagingPolicyException : InvalidOperationException

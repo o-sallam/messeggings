@@ -249,10 +249,20 @@ public class FacebookAutomation
           .filter(inside)
           .map(e => (e.innerText || '').trim()).filter(t => t).join('\n');
 
+        // The comment's age ('3h', '2w', '١ ي') is the text of its own link that is not a profile (its timestamp).
+        let age = null;
+        for (const a of el.querySelectorAll('a[href*=""comment_id=""]')) {
+          if (!inside(a)) continue;
+          const c = idOfLink.get(a) || commentIdOf(a.getAttribute('href'));
+          if (!c || c.id !== own.id || identityOf(a.getAttribute('href'))) continue;
+          const t = (a.innerText || '').trim();
+          if (t && t.length <= 24 && !t.includes('\n')) { age = t; break; }
+        }
+
         el.setAttribute('data-fbm-comment', own.id);
         if (!byId.has(own.id)) {
           byId.set(own.id, { commentId: own.id, parentCommentId: parent, postId: post, userId: author.id,
-            username: author.username, profilePath: author.path, name: name || null, text: text || null });
+            username: author.username, profilePath: author.path, name: name || null, text: text || null, age });
         }
       }
       return [...byId.values()];
@@ -969,20 +979,26 @@ public class FacebookAutomation
     /// <summary>
     /// Reads the comments of one of the page's posts and adds their authors to the commenters list. Nothing is
     /// typed or sent, so it does not count against the daily cap. Loads more comments (and, if asked, replies)
-    /// until maxComments are shown or there is nothing more to load. The comments are also saved with the post.
+    /// until maxComments are shown or there is nothing more to load, or (incremental, with options.KnownCommentIds
+    /// and the Newest order applied) until comments the caller already has are reached. The comments are also saved
+    /// with the post.
     /// </summary>
     public async Task<CommentScanResult> ScanCommentsAsync(
-        string pageId, string postId, int maxComments = 100, bool includeReplies = false, int timeoutSec = 60)
+        string pageId, string postId, int maxComments = 100, bool includeReplies = false, int timeoutSec = 60,
+        CommentScanOptions? options = null)
     {
         timeoutSec = Math.Clamp(timeoutSec, 10, 120);
         maxComments = Math.Clamp(maxComments, 1, MaxCommentsLimit);
         pageId = FacebookIds.PageId(pageId);
         postId = FacebookIds.PostId(pageId, postId);
+        options ??= new CommentScanOptions();
 
-        _logger.LogInformation("Scanning comments of post {PostId} as page {PageId}", postId, pageId);
+        _logger.LogInformation("Scanning comments of post {PostId} as page {PageId} ({Mode}, newest first: {Newest}, {Known} known)",
+            postId, pageId, options.Mode, options.NewestFirst, options.KnownCommentIds?.Count ?? 0);
 
         return await WithBrowserAsync(pageId, (context, page) => ScanPostCommentsAsync(
-            context, page, pageId, postId, maxComments, includeReplies, timeoutSec, new LookupBudget(MaxProfileLookupsPerScan)));
+            context, page, pageId, postId, maxComments, includeReplies, timeoutSec, new LookupBudget(MaxProfileLookupsPerScan),
+            options));
     }
 
     /// <summary>
@@ -994,8 +1010,10 @@ public class FacebookAutomation
     /// </summary>
     public async Task<PostScanResult> ScanPostsAsync(
         string pageId, int maxPosts = 10, bool includeComments = false, int maxCommentsPerPost = 50,
-        bool includeReplies = false, int timeoutSec = 60, bool includeReels = true)
+        bool includeReplies = false, int timeoutSec = 60, bool includeReels = true,
+        IReadOnlyCollection<string>? knownPostIds = null)
     {
+        var known = new HashSet<string>(knownPostIds ?? Array.Empty<string>(), StringComparer.Ordinal);
         timeoutSec = Math.Clamp(timeoutSec, 10, 120);
         maxPosts = Math.Clamp(maxPosts, 1, 50);
         maxCommentsPerPost = Math.Clamp(maxCommentsPerPost, 1, MaxCommentsLimit);
@@ -1012,7 +1030,7 @@ public class FacebookAutomation
             string feedUrl;
             try
             {
-                var feed = await ReadFeedAsync(page, pageId, maxPosts, timeoutSec, notes, harvest);
+                var feed = await ReadFeedAsync(page, pageId, maxPosts, timeoutSec, notes, harvest, known);
                 feedUrl = page.Url;
                 var reels = new List<string>();
                 if (includeReels)
@@ -1020,7 +1038,7 @@ public class FacebookAutomation
                     try
                     {
                         await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
-                        reels = await ReadReelsTabAsync(page, pageId, maxPosts, timeoutSec, notes, harvest);
+                        reels = await ReadReelsTabAsync(page, pageId, maxPosts, timeoutSec, notes, harvest, known);
                     }
                     catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
                     {
@@ -1062,7 +1080,8 @@ public class FacebookAutomation
                 {
                     await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
                     var scan = await ScanPostCommentsAsync(
-                        context, page, pageId, post.PostId, maxCommentsPerPost, includeReplies, timeoutSec, budget);
+                        context, page, pageId, post.PostId, maxCommentsPerPost, includeReplies, timeoutSec, budget,
+                        new CommentScanOptions());
                     var updated = WithStoredType(pageId, scan.StoryId is not null && post.StoryId is null
                         ? post with { StoryId = scan.StoryId, PostId = scan.StoryId }
                         : post);
@@ -1081,237 +1100,442 @@ public class FacebookAutomation
         });
     }
 
-    /// <summary>The comment scan itself, in an open browser already acting as the page.</summary>
+    /// <summary>
+    /// The comment scan itself, in an open browser already acting as the page.
+    /// Incremental (the default): sets the Newest order when asked (else All comments), always keeps the first batch
+    /// shown, and with KnownCommentIds stops loading once min(3, their number) of them are loaded, but only when the
+    /// Newest order was really applied. Full: All comments, loaded to the end, maxComments or the time limit, and
+    /// reports whether the end was reached (Complete). Authors of comments the caller or this service already has are
+    /// not looked up again, and nothing is saved when nothing changed, so a scan that finds nothing new stays short.
+    /// </summary>
     private async Task<CommentScanResult> ScanPostCommentsAsync(
         IBrowserContext context, IPage page, string pageId, string postId, int maxComments, bool includeReplies,
-        int timeoutSec, LookupBudget budget)
+        int timeoutSec, LookupBudget budget, CommentScanOptions options)
     {
         var notes = new List<string>();
+        var full = options.Mode == CommentScanMode.Full;
+        var knownIds = full
+            ? new HashSet<string>()
+            : new HashSet<string>(options.KnownCommentIds ?? Array.Empty<string>(), StringComparer.Ordinal);
+        var progress = options.Progress;
+        var jobStarted = DateTime.UtcNow;
         void Say(string what) => _sessionManager.Activity = $"scan {postId}: {what} ({DateTime.UtcNow:HH:mm:ss}Z)";
-        Say("opening the post");
-        await OpenCommentsAsync(page, pageId, postId, commentId: null, timeoutSec, notes);
-        Say("post opened");
 
-        // The reel or video the post opened as. The reel viewer can move to the next reel; its comments are not
-        // this post's, so loading stops if that happens.
-        var openedUrl = page.Url;
-        var videoId = VideoIdOf(openedUrl);
-        var inReelViewer = IsReelViewer(openedUrl);
-
-        // A post page also shows more of the page's posts below it, with their comments. Comment links name their
-        // post, so only the comments of this post are kept: the post is known from the feed, or is the post ID
-        // asked for, or else the post of the first comment on the page (the post itself is at the top).
-        // A post that opened in the reel viewer was asked for by its own ID (or by the reel's).
-        var known = _posts.Find(pageId, postId);
-        var storyId = known?.StoryId
-            ?? (inReelViewer && postId != videoId && !postId.StartsWith("pfbid", StringComparison.Ordinal) ? postId : null);
-        var ownIds = new HashSet<string?> { null, postId, known?.VideoId, videoId };
-        var acceptedReelPost = false;
-        async Task<List<RawComment>> ReadOwnCommentsAsync()
+        // Facebook's data about the comments, read as they load, gives their exact times.
+        var times = new CommentTimes();
+        times.Watch(page);
+        try
         {
-            var all = await ReadCommentsAsync(page);
-            storyId ??= all.Any(c => c.PostId == postId)
-                ? postId
-                : all.Select(c => c.PostId).FirstOrDefault(id => id is not null);
-            var own = all.Where(c => ownIds.Contains(c.PostId) || c.PostId == storyId).ToList();
+            Say("opening the post");
+            await OpenCommentsAsync(page, pageId, postId, commentId: null, timeoutSec, notes);
+            Say("post opened");
 
-            // The reel viewer shows one comments panel, the open reel's. If its comment links name a post ID of
-            // their own (one for all of them), they are still this reel's comments.
-            var named = all.Select(c => c.PostId).Distinct().ToList();
-            if (own.Count == 0 && inReelViewer && named is [{ } reelPost])
+            // The reel or video the post opened as. The reel viewer can move to the next reel; its comments are not
+            // this post's, so loading stops if that happens.
+            var openedUrl = page.Url;
+            var videoId = VideoIdOf(openedUrl);
+            var inReelViewer = IsReelViewer(openedUrl);
+
+            // A post page also shows more of the page's posts below it, with their comments. Comment links name their
+            // post, so only the comments of this post are kept: the post is known from the feed, or is the post ID
+            // asked for, or else the post of the first comment on the page (the post itself is at the top).
+            // A post that opened in the reel viewer was asked for by its own ID (or by the reel's).
+            var stored = _posts.Find(pageId, postId);
+            var storyId = stored?.StoryId
+                ?? (inReelViewer && postId != videoId && !postId.StartsWith("pfbid", StringComparison.Ordinal) ? postId : null);
+            var ownIds = new HashSet<string?> { null, postId, stored?.VideoId, videoId };
+            var acceptedReelPost = false;
+            async Task<List<RawComment>> ReadOwnCommentsAsync()
             {
-                if (!acceptedReelPost)
+                var all = await ReadCommentsAsync(page);
+                storyId ??= all.Any(c => c.PostId == postId)
+                    ? postId
+                    : all.Select(c => c.PostId).FirstOrDefault(id => id is not null);
+                var own = all.Where(c => ownIds.Contains(c.PostId) || c.PostId == storyId).ToList();
+
+                // The reel viewer shows one comments panel, the open reel's. If its comment links name a post ID of
+                // their own (one for all of them), they are still this reel's comments.
+                var named = all.Select(c => c.PostId).Distinct().ToList();
+                if (own.Count == 0 && inReelViewer && named is [{ } reelPost])
                 {
-                    notes.Add($"Comments in the reel's panel name post {reelPost}; kept as this reel's");
-                    acceptedReelPost = true;
+                    if (!acceptedReelPost)
+                    {
+                        notes.Add($"Comments in the reel's panel name post {reelPost}; kept as this reel's");
+                        acceptedReelPost = true;
+                    }
+
+                    ownIds.Add(reelPost);
+                    return all;
                 }
 
-                ownIds.Add(reelPost);
-                return all;
+                return own;
             }
 
-            return own;
-        }
-
-        // Facebook's default order ("Most relevant") hides comments it ranks low; "All comments" shows every one.
-        Say("switching to all comments");
-        await TryShowAllCommentsAsync(page, notes);
-
-        // The comments seen so far, in the order first seen. A round's read replaces nothing: the comments panel may
-        // unmount the ones scrolled out of view, and a read that only counted what is in the page now would lose them.
-        var seen = new Dictionary<string, RawComment>();
-        int AddSeen(IEnumerable<RawComment> read)
-        {
-            var added = 0;
-            foreach (var c in read)
+            // The order. Facebook's default ("Most relevant") hides comments it ranks low. Incremental with
+            // newestFirst wants "Newest", so new comments come first; an early stop is safe only in that order.
+            var newestApplied = false;
+            if (!full && options.NewestFirst)
             {
-                if (seen.TryAdd(c.CommentId, c))
+                Say("setting the Newest order");
+                newestApplied = await TrySetCommentOrderAsync(page, CommentOrder.Newest, notes);
+                if (!newestApplied)
                 {
-                    added++;
+                    notes.Add("The Newest order could not be applied: comments are read in the 'All comments' order, " +
+                              "with no early stop at known comments (in that order it would miss the new ones)");
+                    await TrySetCommentOrderAsync(page, CommentOrder.All, notes);
+                }
+            }
+            else
+            {
+                Say("setting the All comments order");
+                await TrySetCommentOrderAsync(page, CommentOrder.All, notes);
+                if (!full && knownIds.Count > 0)
+                {
+                    notes.Add("knownCommentIds stop the loading only with newestFirst; read without an early stop");
                 }
             }
 
-            return added;
-        }
-
-        Say("first read");
-        AddSeen(await ReadOwnCommentsAsync());
-        var expected = await ExpectedCommentCountAsync(page);
-        var started = DateTime.UtcNow;
-        var stalls = 0;
-        var rounds = 0;
-        for (; rounds < MaxCommentScanRounds && seen.Count < maxComments; rounds++)
-        {
-            if (DateTime.UtcNow - started > MaxCommentScanTime)
+            // The comments seen so far, in the order first seen. A round's read replaces nothing: the comments panel
+            // may unmount the ones scrolled out of view, and a read that only counted what is in the page now would
+            // lose them.
+            var seen = new Dictionary<string, RawComment>();
+            int AddSeen(IEnumerable<RawComment> read)
             {
-                notes.Add($"Stopped loading after {MaxCommentScanTime.TotalMinutes:0} minutes with {seen.Count} comments");
-                break;
-            }
-
-            if (inReelViewer && VideoIdOf(page.Url) != videoId)
-            {
-                notes.Add($"The reel viewer moved on to {page.Url}; stopped loading comments");
-                break;
-            }
-
-            Say($"round {rounds}: {seen.Count} comments, loading more");
-            var loaded = await LoadMoreCommentsAsync(page, includeReplies);
-            Say($"round {rounds}: {seen.Count} comments, reading");
-            if (!loaded)
-            {
-                // Nothing to click and the panel did not scroll: maybe the next comments are still on their way.
-                await Human.PauseAsync(2000, 3000);
-            }
-
-            if (inReelViewer && VideoIdOf(page.Url) != videoId)
-            {
-                notes.Add($"The reel viewer moved on to {page.Url}; stopped loading comments");
-                break;
-            }
-
-            var added = AddSeen(await ReadOwnCommentsAsync());
-            if (added > 0)
-            {
-                stalls = 0;
-                if (rounds % 10 == 0)
+                var added = 0;
+                foreach (var c in read)
                 {
-                    _logger.LogInformation("Loading comments of post {PostId}: {Count} so far (round {Round}); {Memory}",
-                        postId, seen.Count, rounds, MemoryInfo.Describe());
+                    if (seen.TryAdd(c.CommentId, c))
+                    {
+                        added++;
+                    }
                 }
 
-                continue;
+                if (progress is not null)
+                {
+                    progress.LoadedCount = Math.Min(seen.Count, maxComments);
+                }
+
+                return added;
             }
 
-            if (expected is { } total && seen.Count >= total)
+            Say("first read");
+            AddSeen(await ReadOwnCommentsAsync());
+            var expected = await ExpectedCommentCountAsync(page);
+            if (progress is not null)
             {
-                break;
+                progress.ExpectedCount = expected;
             }
 
-            if (++stalls >= MaxCommentScanStalls)
+            var started = DateTime.UtcNow;
+            var stalls = 0;
+            var nothingToLoad = 0;
+            var rounds = 0;
+            string stop;
+            var reachedEnd = false;
+            while (true)
             {
-                break;
+                if (newestApplied && KnownReached(seen.Keys.Count(knownIds.Contains), knownIds.Count))
+                {
+                    stop = $"stopped at known comments ({seen.Keys.Count(knownIds.Contains)} of the caller's loaded)";
+                    break;
+                }
+
+                if (seen.Count >= maxComments)
+                {
+                    stop = $"stopped at maxComments ({maxComments})";
+                    reachedEnd = expected is { } e && seen.Count >= e;
+                    break;
+                }
+
+                if (rounds >= MaxCommentScanRounds)
+                {
+                    stop = $"stopped after {MaxCommentScanRounds} loads";
+                    break;
+                }
+
+                if (DateTime.UtcNow - started > MaxCommentScanTime)
+                {
+                    stop = $"stopped at the time limit ({MaxCommentScanTime.TotalMinutes:0} minutes)";
+                    break;
+                }
+
+                if (inReelViewer && VideoIdOf(page.Url) != videoId)
+                {
+                    stop = $"the reel viewer moved on to {page.Url}; stopped loading";
+                    break;
+                }
+
+                rounds++;
+                Say($"round {rounds}: {seen.Count} comments, loading more");
+                var loaded = await LoadMoreCommentsAsync(page, includeReplies);
+                if (loaded)
+                {
+                    nothingToLoad = 0;
+                }
+                else
+                {
+                    // Nothing to click and the panel did not scroll: the end, or the next comments are on their way.
+                    nothingToLoad++;
+                    await Human.PauseAsync(1500, 2500);
+                }
+
+                if (inReelViewer && VideoIdOf(page.Url) != videoId)
+                {
+                    stop = $"the reel viewer moved on to {page.Url}; stopped loading";
+                    break;
+                }
+
+                Say($"round {rounds}: {seen.Count} comments, reading");
+                if (AddSeen(await ReadOwnCommentsAsync()) > 0)
+                {
+                    stalls = 0;
+                    if (rounds % 10 == 0)
+                    {
+                        _logger.LogInformation("Loading comments of post {PostId}: {Count} so far (round {Round}); {Memory}",
+                            postId, seen.Count, rounds, MemoryInfo.Describe());
+                    }
+
+                    continue;
+                }
+
+                if (expected is { } total && seen.Count >= total)
+                {
+                    stop = "all the comments Facebook counts are loaded";
+                    reachedEnd = true;
+                    break;
+                }
+
+                if (nothingToLoad >= 3)
+                {
+                    stop = "the end of the comments was reached (nothing more to load)";
+                    reachedEnd = true;
+                    break;
+                }
+
+                if (++stalls >= MaxCommentScanStalls)
+                {
+                    stop = $"loading stalled ({MaxCommentScanStalls} loads brought nothing new)";
+                    break;
+                }
+
+                await Human.PauseAsync(1000, 2000);
             }
 
-            await Human.PauseAsync(1500, 2500);
+            Say($"loaded {seen.Count} comments; completing them");
+            var comments = seen.Values.Take(maxComments).ToList();
+
+            // Exact times: from the GraphQL responses (read as they came) and the page's own data, only for comments
+            // the caller does not have yet.
+            var unknown = comments.Where(c => !knownIds.Contains(c.CommentId)).Select(c => c.CommentId).ToList();
+            if (unknown.Count > 0)
+            {
+                await times.SettleAsync(TimeSpan.FromSeconds(3));
+                await times.ReadPageAsync(page, unknown.Where(id => times.Of(id) is null).ToList());
+            }
+
+            var storedById = new Dictionary<string, ScannedComment>(StringComparer.Ordinal);
+            foreach (var c in stored?.Comments ?? new List<ScannedComment>())
+            {
+                storedById.TryAdd(c.CommentId, c);
+            }
+
+            var result = new List<ScannedComment>();
+            var toRecord = new List<(CommentAuthor Author, string PostId, string CommentId)>();
+            foreach (var raw in comments)
+            {
+                storedById.TryGetValue(raw.CommentId, out var old);
+                CommentAuthor author;
+                if (old is { Author.UserId: not null })
+                {
+                    // Read before: its author's ID is known (no profile page is opened again).
+                    author = old.Author with { Name = raw.Author.Name ?? old.Author.Name };
+                }
+                else if (knownIds.Contains(raw.CommentId))
+                {
+                    author = raw.Author; // the caller has it already: no profile look-up
+                }
+                else
+                {
+                    // Profile lookups open pages, so a scan does only a few; the rest keep their username.
+                    author = await CompleteAuthorAsync(context, raw.Author, raw.ProfilePath, budget);
+                }
+
+                var byPage = IsPage(author, pageId);
+                if (old is null && !byPage && (author.UserId ?? author.Username) is not null)
+                {
+                    toRecord.Add((author, storyId ?? postId, raw.CommentId));
+                }
+
+                result.Add(new ScannedComment(raw.CommentId, raw.ParentCommentId, author, raw.Text, byPage, raw.Age,
+                    times.Of(raw.CommentId) ?? old?.CreatedAtUtc));
+            }
+
+            // One save for all the new commenters (each save writes the whole list to the database), and the post's
+            // comments only when something changed: a scan that found nothing new writes nothing.
+            if (toRecord.Count > 0)
+            {
+                _commenters.RecordMany(pageId, toRecord);
+            }
+
+            var type = inReelViewer ? "reel" : videoId is not null ? "video" : null;
+            var changed = stored is null || toRecord.Count > 0 ||
+                          result.Any(c => !storedById.TryGetValue(c.CommentId, out var o) || o.Text != c.Text ||
+                                          (o.CreatedAtUtc is null && c.CreatedAtUtc is not null)) ||
+                          (storyId is not null && stored.StoryId != storyId) ||
+                          (videoId is not null && videoId != (stored.StoryId ?? storyId) && stored.VideoId is null) ||
+                          (type is not null && stored.Type != type && stored.Type != "reel");
+            if (changed)
+            {
+                _posts.SaveComments(pageId, postId, storyId, videoId, result, type);
+            }
+
+            var newToCaller = result.Count(c => !knownIds.Contains(c.CommentId));
+            var elapsed = (DateTime.UtcNow - jobStarted).TotalSeconds;
+            notes.Add($"{(full ? "Full" : "Incremental")} scan: read {result.Count} comments " +
+                      (full ? "" : $"({newToCaller} not in knownCommentIds) ") +
+                      $"after {rounds} loads; {stop}; Facebook shows {expected?.ToString() ?? "no exact count"}" +
+                      (includeReplies ? "" : " (that count includes replies; includeReplies is off)") +
+                      $"; {elapsed:0.0}s in the browser{(changed ? "" : "; nothing new to save")}; {MemoryInfo.Describe()}");
+            _logger.LogInformation("✅ Scanned {Count} comments on post {PostId} ({Mode}, {New} new to the caller, {Seconds:0.0}s): {Stop}",
+                result.Count, postId, options.Mode, newToCaller, elapsed, stop);
+
+            if (result.Count == 0)
+            {
+                if (!notes.Any(n => n.StartsWith(NoCommentsVisible, StringComparison.Ordinal)))
+                {
+                    notes.Add($"No comments of this post among those shown; {await DescribeCommentsAsync(page)}");
+                }
+
+                // Not on every monitoring round of a post that has no comments: the store keeps only 30 screenshots.
+                if (expected is not 0 && ShouldSaveEmptyScreenshot(postId))
+                {
+                    await SaveScreenshotAsync(page, "comments-empty", string.Join(" | ", notes));
+                }
+            }
+
+            return new CommentScanResult(result, storyId, openedUrl, notes, options.Mode, expected,
+                full ? reachedEnd : null);
         }
-
-        Say($"loaded {seen.Count} comments; looking up authors and saving");
-        var comments = seen.Values.ToList();
-        notes.Add(expected is { } n
-            ? $"Read {comments.Count} comments after {rounds} loads in {(DateTime.UtcNow - started).TotalSeconds:0}s; Facebook says {n} (replies count in that number{(includeReplies ? "" : "; includeReplies is off")}); {MemoryInfo.Describe()}"
-            : $"Read {comments.Count} comments after {rounds} loads in {(DateTime.UtcNow - started).TotalSeconds:0}s; {MemoryInfo.Describe()}");
-
-        var result = new List<ScannedComment>();
-        var toRecord = new List<(CommentAuthor Author, string PostId, string CommentId)>();
-        foreach (var raw in comments.Take(maxComments))
+        finally
         {
-            // Profile lookups open pages, so a scan does only a few; the rest keep their username.
-            var author = await CompleteAuthorAsync(context, raw.Author, raw.ProfilePath, budget);
-            var byPage = IsPage(author, pageId);
-            if (!byPage && (author.UserId ?? author.Username) is not null)
-            {
-                toRecord.Add((author, storyId ?? postId, raw.CommentId));
-            }
-
-            result.Add(new ScannedComment(raw.CommentId, raw.ParentCommentId, author, raw.Text, byPage));
+            times.Stop(page);
         }
-
-        // One save for all the commenters (not one per comment: each save writes the whole list to the database).
-        _commenters.RecordMany(pageId, toRecord);
-
-        var type = inReelViewer ? "reel" : videoId is not null ? "video" : null;
-        _posts.SaveComments(pageId, postId, storyId, videoId, result, type);
-        _logger.LogInformation("✅ Scanned {Count} comments on post {PostId}", result.Count, postId);
-
-        if (result.Count == 0)
-        {
-            if (!notes.Any(n => n.StartsWith(NoCommentsVisible, StringComparison.Ordinal)))
-            {
-                notes.Add($"No comments of this post among those shown; {await DescribeCommentsAsync(page)}");
-            }
-
-            await SaveScreenshotAsync(page, "comments-empty", string.Join(" | ", notes));
-        }
-
-        return new CommentScanResult(result, storyId, openedUrl, notes);
     }
 
-    // The comments sort control ("Most relevant" is Facebook's default and hides comments it ranks low) and the entry
-    // of its menu that shows every comment.
+    private static readonly Dictionary<string, DateTime> EmptyScreenshotTimes = new();
+
+    /// <summary>At most one comments-empty screenshot per post every 30 minutes.</summary>
+    private static bool ShouldSaveEmptyScreenshot(string postId)
+    {
+        lock (EmptyScreenshotTimes)
+        {
+            var now = DateTime.UtcNow;
+            if (EmptyScreenshotTimes.TryGetValue(postId, out var last) && now - last < TimeSpan.FromMinutes(30))
+            {
+                return false;
+            }
+
+            EmptyScreenshotTimes[postId] = now;
+            return true;
+        }
+    }
+
+    private enum CommentOrder { All, Newest }
+
+    // The comments order control, named with the order in use: "Most relevant" (Facebook's default, which hides
+    // comments it ranks low), "Newest", "All comments", and the Arabic UI's names.
     private static readonly Regex CommentSortName =
-        new(@"^\s*(most relevant|top comments|newest|oldest|الأكثر صلة|الأحدث|الأقدم|الأكثر ملاءمة|التعليقات الأبرز)\s*$",
+        new(@"^\s*(most relevant|top comments|newest|newest first|oldest|all comments|الأكثر صلة|الأكثر ملاءمة|التعليقات الأبرز|الأحدث|الأحدث أولاً|الأقدم|كل التعليقات|جميع التعليقات)\s*$",
             RegexOptions.IgnoreCase);
 
     private static readonly Regex AllCommentsName =
         new(@"^\s*(all comments|كل التعليقات|جميع التعليقات|عرض كل التعليقات)", RegexOptions.IgnoreCase);
 
+    private static readonly Regex NewestName =
+        new(@"^\s*(newest|الأحدث|الأحدث أولاً|الأحدث أولًا)", RegexOptions.IgnoreCase);
+
+    // Invisible characters Facebook puts in labels (a BOM after "Most relevant", direction marks).
+    private static readonly Regex InvisibleChars = new(@"[​-‏⁦-⁩﻿]");
+
+    private static string CleanLabel(string text) => Regex.Replace(InvisibleChars.Replace(text, ""), @"\s+", " ").Trim();
+
     /// <summary>
-    /// Switches the comments' order from "Most relevant" to "All comments", which shows the comments Facebook would
-    /// otherwise hide. Best effort: when the control or the entry is not found, the scan goes on with what is shown.
+    /// Sets the comments order ("All comments" or "Newest") through the order control and its menu. True only when
+    /// the control then names the wanted order (or already did): an order that cannot be confirmed counts as not
+    /// applied. Notes say what happened, including the menu's entries when the wanted one was not found.
     /// </summary>
-    private async Task TryShowAllCommentsAsync(IPage page, List<string> notes)
+    private async Task<bool> TrySetCommentOrderAsync(IPage page, CommentOrder order, List<string> notes)
     {
+        var wanted = order == CommentOrder.Newest ? NewestName : AllCommentsName;
+        var label = order == CommentOrder.Newest ? "Newest" : "All comments";
+        async Task<ILocator?> ControlAsync() => await FirstOnScreenAsync(page,
+            page.GetByRole(AriaRole.Button, new() { NameRegex = CommentSortName })
+                .Or(page.GetByRole(AriaRole.Combobox, new() { NameRegex = CommentSortName })));
+
         try
         {
-            var sort = await FirstOnScreenAsync(page,
-                page.GetByRole(AriaRole.Button, new() { NameRegex = CommentSortName })
-                    .Or(page.GetByRole(AriaRole.Combobox, new() { NameRegex = CommentSortName })));
-            if (sort is null)
+            var control = await ControlAsync();
+            if (control is null)
             {
-                var already = page.GetByRole(AriaRole.Button, new() { NameRegex = AllCommentsName });
-                notes.Add(await already.CountAsync() > 0
-                    ? "Comments are already shown as 'All comments'"
-                    : "No comment order control found (comments are read in the order shown)");
-                return;
+                notes.Add($"No comment order control found: comments are read in the order shown (not '{label}')");
+                return false;
             }
 
-            var current = (await sort.InnerTextAsync(new() { Timeout = 3000 })).Trim();
-            await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
-            await sort.ClickAsync(new() { Timeout = 5000 });
+            var current = CleanLabel(await control.InnerTextAsync(new() { Timeout = 3000 }));
+            if (wanted.IsMatch(current))
+            {
+                notes.Add($"Comment order is already '{current}'");
+                return true;
+            }
 
-            var entry = page.GetByRole(AriaRole.Menuitem, new() { NameRegex = AllCommentsName })
-                .Or(page.GetByRole(AriaRole.Menuitemradio, new() { NameRegex = AllCommentsName }))
-                .Or(page.GetByRole(AriaRole.Option, new() { NameRegex = AllCommentsName }));
+            await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
+            await control.ClickAsync(new() { Timeout = 5000 });
+
+            var entry = page.GetByRole(AriaRole.Menuitem, new() { NameRegex = wanted })
+                .Or(page.GetByRole(AriaRole.Menuitemradio, new() { NameRegex = wanted }))
+                .Or(page.GetByRole(AriaRole.Option, new() { NameRegex = wanted }))
+                .Or(page.GetByRole(AriaRole.Radio, new() { NameRegex = wanted }));
             var item = await FirstOnScreenAsync(page, entry);
             if (item is null)
             {
-                var shown = await page.EvaluateAsync<string[]>(@"() => [...document.querySelectorAll('[role=menuitem],[role=menuitemradio],[role=option],[role=menu] [role=button]')]
+                // A menu whose entries have no role: the entry's own text, inside the open menu or dialog.
+                var menu = page.Locator("[role=menu], [role=listbox], [role=dialog]").Last;
+                if (await menu.CountAsync() > 0)
+                {
+                    item = await FirstOnScreenAsync(page, menu.GetByText(wanted));
+                }
+            }
+
+            if (item is null)
+            {
+                var shown = await page.EvaluateAsync<string[]>(@"() => [...document.querySelectorAll('[role=menuitem],[role=menuitemradio],[role=option],[role=radio],[role=menu] [role=button]')]
                     .filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
                     .slice(0, 8).map(e => (e.innerText || e.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 60))");
                 await page.Keyboard.PressAsync("Escape");
-                notes.Add($"Comment order '{current}': the 'All comments' entry was not found; the menu showed: " +
-                    (shown.Length > 0 ? string.Join(" | ", shown) : "nothing"));
-                return;
+                notes.Add($"Comment order '{current}': the '{label}' entry was not found; the menu showed: " +
+                          (shown.Length > 0 ? string.Join(" | ", shown) : "nothing"));
+                return false;
             }
 
             await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
             await item.ClickAsync(new() { Timeout = 5000 });
             await Human.PauseAsync(2000, 3500); // the comments reload in the new order
-            notes.Add($"Comment order changed from '{current}' to 'All comments'");
+
+            // Applied only if the control now names the wanted order.
+            var after = await ControlAsync();
+            var now = after is null ? null : CleanLabel(await after.InnerTextAsync(new() { Timeout = 3000 }));
+            if (now is not null && wanted.IsMatch(now))
+            {
+                notes.Add($"Comment order changed from '{current}' to '{now}'");
+                return true;
+            }
+
+            notes.Add($"Clicked '{label}', but the comment order control now shows '{now ?? "nothing"}': not confirmed");
+            return false;
         }
         catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
         {
-            notes.Add($"Comment order not changed: {ex.Message.Split('\n')[0]}");
+            notes.Add($"Comment order not changed to '{label}': {ex.Message.Split('\n')[0]}");
             try
             {
                 await page.Keyboard.PressAsync("Escape");
@@ -1320,10 +1544,12 @@ public class FacebookAutomation
             {
                 // The menu was not open: nothing to close.
             }
+
+            return false;
         }
     }
 
-    // The comment count Facebook shows on a post or reel: "12 comments", "Comment, 182 comments", "1.2K comments".
+    // The comment count Facebook shows on a post or reel: "12 comments", "Comment, 182 comments" ("1.2K" is not exact: null).
     private const string ExpectedCountScript = @"() => {
       const digits = t => t.replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
       const re = /([\d٠-٩][\d٠-٩.,]*)\s*([KkMm]?)\s*(comments?|تعليقات|تعليقًا|تعليق)\s*$/i;
@@ -1335,10 +1561,11 @@ public class FacebookAutomation
         if (text.length > 60) continue;
         const m = digits(text).match(re);
         if (!m) continue;
-        let n = parseFloat(m[1].replace(/,/g, ''));
+        // '1.2K comments' is not an exact count: not used (the count is reported only when exact).
+        if (m[2]) continue;
+        const n = parseInt(m[1].replace(/[.,٬]/g, ''), 10);
         if (!isFinite(n)) continue;
-        if (/k/i.test(m[2])) n *= 1000; else if (/m/i.test(m[2])) n *= 1000000;
-        best = Math.max(best || 0, Math.round(n));
+        best = Math.max(best || 0, n);
       }
       return best;
     }";
@@ -1373,7 +1600,8 @@ public class FacebookAutomation
     /// Opens the page's profile and scrolls its feed until maxPosts posts are read or no new ones load.
     /// </summary>
     private async Task<List<PagePost>> ReadFeedAsync(
-        IPage page, string pageId, int maxPosts, int timeoutSec, List<string> notes, StoryHarvest harvest)
+        IPage page, string pageId, int maxPosts, int timeoutSec, List<string> notes, StoryHarvest harvest,
+        IReadOnlySet<string> known)
     {
         var url = $"{FacebookHome}/profile.php?id={pageId}";
         _logger.LogInformation("Opening the page's feed: {Url}", url);
@@ -1406,8 +1634,16 @@ public class FacebookAutomation
                 byUnit[unit] = post;
             }
 
-            if (Distinct(byUnit.OrderBy(kv => kv.Key).Select(kv => kv.Value)).Count >= maxPosts)
+            var read = Distinct(byUnit.OrderBy(kv => kv.Key).Select(kv => kv.Value));
+            if (read.Count >= maxPosts)
             {
+                break;
+            }
+
+            // Known posts reached (at least 3 of them, or all there are: a pinned post alone does not stop it).
+            if (KnownReached(read.Count(p => p.Ids().Any(known.Contains)), known.Count))
+            {
+                notes.Add($"Feed: stopped at known posts after {read.Count} posts");
                 break;
             }
 
@@ -1442,11 +1678,18 @@ public class FacebookAutomation
     }
 
     /// <summary>
+    /// The stop rule for known items (comments or posts the caller already has): at least min(3, their number) of
+    /// them were read. Requiring several keeps one pinned or out-of-order item from hiding new ones.
+    /// </summary>
+    private static bool KnownReached(int knownRead, int knownCount) => knownCount > 0 && knownRead >= Math.Min(3, knownCount);
+
+    /// <summary>
     /// Opens the page's Reels tab and scrolls it until maxReels reels are listed or no more load. Returns the reel
     /// IDs, newest first. The tab loads its reels (with their posts' IDs) through GraphQL, which harvest reads.
     /// </summary>
     private async Task<List<string>> ReadReelsTabAsync(
-        IPage page, string pageId, int maxReels, int timeoutSec, List<string> notes, StoryHarvest harvest)
+        IPage page, string pageId, int maxReels, int timeoutSec, List<string> notes, StoryHarvest harvest,
+        IReadOnlySet<string> known)
     {
         var url = $"{FacebookHome}/profile.php?id={pageId}&sk=reels_tab";
         _logger.LogInformation("Opening the page's Reels tab: {Url}", url);
@@ -1482,6 +1725,12 @@ public class FacebookAutomation
 
             if (reels.Count >= maxReels)
             {
+                break;
+            }
+
+            if (KnownReached(reels.Count(known.Contains), known.Count))
+            {
+                notes.Add($"Reels tab: stopped at known reels after {reels.Count} reels");
                 break;
             }
 
@@ -1680,6 +1929,19 @@ public class FacebookAutomation
             var page = await GetPageAsync(context);
             _sessionManager.LivePage = page;
 
+            // The login is not checked on Facebook's home page before every job (it was confirmed a moment ago): a
+            // job that is sent to a login or checkpoint screen fails as "not logged in", and the next one checks.
+            var sawLogin = false;
+            void OnNavigated(object? sender, IFrame frame)
+            {
+                if (frame == page.MainFrame && SessionManager.IsLoginOrChallenge(frame.Url))
+                {
+                    sawLogin = true;
+                }
+            }
+
+            page.FrameNavigated += OnNavigated;
+
             try
             {
                 if (!string.IsNullOrEmpty(pageId))
@@ -1699,15 +1961,31 @@ public class FacebookAutomation
                     }
                 }
 
-                return await action(context, page);
+                var result = await action(context, page);
+                if (SessionManager.IsLoginOrChallenge(page.Url))
+                {
+                    // E.g. a scan that ended on a login screen read nothing: that is not "no comments".
+                    throw new InvalidOperationException("The job ended on a Facebook login or security check screen.");
+                }
+
+                return result;
             }
             catch (Exception ex)
             {
                 await SaveScreenshotAsync(page, "error", ex.Message);
+                if (ex is not NotLoggedInException && (sawLogin || SessionManager.IsLoginOrChallenge(page.Url)))
+                {
+                    _sessionManager.ForgetVerification();
+                    throw new NotLoggedInException(
+                        $"Facebook showed a login or security check screen ({page.Url.Split('?')[0]}): the session may have " +
+                        $"ended. Check GET /api/session/check, log in with POST /api/session/login if needed. ({ex.Message.Split('\n')[0]})");
+                }
+
                 throw;
             }
             finally
             {
+                page.FrameNavigated -= OnNavigated;
                 _sessionManager.LivePage = null;
                 _sessionManager.Activity = null;
                 await context.CloseAsync();
@@ -1880,7 +2158,8 @@ public class FacebookAutomation
     {
         await OpenPostAsync(page, pageId, postId, commentId, timeoutSec);
         notes.Add($"Opened {page.Url}");
-        if (await WaitForAnyCommentAsync(page, 8))
+        // The reel viewer shows comments only once its panel is opened: no long wait for them there.
+        if (await WaitForAnyCommentAsync(page, IsReelViewer(page.Url) ? 2 : 8))
         {
             return true;
         }
@@ -2133,7 +2412,7 @@ public class FacebookAutomation
                 continue;
             }
 
-            comments.Add(new RawComment(id, Str("parentCommentId"), Str("postId"), author, profilePath, Str("text")));
+            comments.Add(new RawComment(id, Str("parentCommentId"), Str("postId"), author, profilePath, Str("text"), Str("age")));
         }
 
         return comments;
@@ -2358,7 +2637,8 @@ public class FacebookAutomation
         context.Pages.FirstOrDefault() ?? await context.NewPageAsync();
 
     private sealed record RawComment(
-        string CommentId, string? ParentCommentId, string? PostId, CommentAuthor Author, string? ProfilePath, string? Text);
+        string CommentId, string? ParentCommentId, string? PostId, CommentAuthor Author, string? ProfilePath, string? Text,
+        string? Age = null);
 
     /// <summary>How many profile pages a job may still open to look up numeric IDs.</summary>
     private sealed class LookupBudget(int remaining)
