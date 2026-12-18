@@ -18,14 +18,17 @@ public class CommentsController : ControllerBase
     private readonly JobQueue _queue;
     private readonly FacebookAutomation _automation;
     private readonly CommenterRegistry _commenters;
+    private readonly SendJobFactory _jobs;
     private readonly ILogger<CommentsController> _logger;
 
     public CommentsController(
-        JobQueue queue, FacebookAutomation automation, CommenterRegistry commenters, ILogger<CommentsController> logger)
+        JobQueue queue, FacebookAutomation automation, CommenterRegistry commenters, SendJobFactory jobs,
+        ILogger<CommentsController> logger)
     {
         _queue = queue;
         _automation = automation;
         _commenters = commenters;
+        _jobs = jobs;
         _logger = logger;
     }
 
@@ -56,11 +59,19 @@ public class CommentsController : ControllerBase
 
         // The same reply (page, comment and text) asked again while the first is queued, running or done is that
         // first job: a retried request never posts a second, identical reply. A failed one may be queued again.
-        var (job, existing) = _queue.EnqueueUnlessSame(JobKind.CommentReply, request,
-            async () => await _automation.ReplyToCommentAsync(
-                request.PageId, request.PostId, request.CommentId, request.Message, request.TimeoutSeconds),
-            sameAs: other => other.Request is ReplyToCommentRequest r && r.PageId == request.PageId &&
-                             r.CommentId == request.CommentId && r.Message == request.Message);
+        AutomationJob job;
+        bool existing;
+        try
+        {
+            (job, existing) = _queue.EnqueueUnlessSame(JobKind.CommentReply, request, _jobs.Reply(request),
+                sameAs: other => other.Request is ReplyToCommentRequest r && r.PageId == request.PageId &&
+                                 r.CommentId == request.CommentId && r.Message == request.Message);
+        }
+        catch (JobNotRecordedException ex)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = ex.Message });
+        }
+
         if (existing)
         {
             _logger.LogInformation("Comment reply to {CommentId} asked again: returning job {JobId} ({State})",

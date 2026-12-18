@@ -12,14 +12,16 @@ public class MessagesController : ControllerBase
     private readonly JobQueue _queue;
     private readonly FacebookAutomation _automation;
     private readonly StateStorage _storage;
+    private readonly SendJobFactory _jobs;
     private readonly ILogger<MessagesController> _logger;
 
     public MessagesController(
-        JobQueue queue, FacebookAutomation automation, StateStorage storage, ILogger<MessagesController> logger)
+        JobQueue queue, FacebookAutomation automation, StateStorage storage, SendJobFactory jobs, ILogger<MessagesController> logger)
     {
         _queue = queue;
         _automation = automation;
         _storage = storage;
+        _jobs = jobs;
         _logger = logger;
     }
 
@@ -84,21 +86,16 @@ public class MessagesController : ControllerBase
             return StatusCode(StatusCodes.Status403Forbidden, new { error = ex.Message });
         }
 
-        var job = _queue.Enqueue(JobKind.Message, request, async () =>
+        AutomationJob job;
+        try
         {
-            if (privateReply)
-            {
-                await _automation.SendPrivateReplyAsync(request.PageId, request.RecipientId, request.PostId!,
-                    request.CommentId!, request.Message, request.TimeoutSeconds);
-            }
-            else
-            {
-                await _automation.SendMessageAsync(
-                    request.PageId, request.RecipientId, request.Message, request.TimeoutSeconds);
-            }
+            job = _queue.Enqueue(JobKind.Message, request, _jobs.Message(request));
+        }
+        catch (JobNotRecordedException ex)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = ex.Message });
+        }
 
-            return null;
-        });
         _logger.LogInformation("Queued message job {JobId} for {RecipientId}{Via}", job.Id, request.RecipientId,
             privateReply ? $" (private reply to comment {request.CommentId})" : "");
 

@@ -141,7 +141,17 @@ The rule is checked again just before the message is sent.
 `GET /api/Messages/jobs/{jobId}`
 
 Returns the same shape as above, with `status` = `Queued`, `Sending`, `Sent` or `Failed`.
-`404` if the job is unknown. Jobs are kept **in memory for 24 hours** and are **lost if the server restarts**.
+`404` if the job is unknown. Message and public-reply jobs are **saved in the database for 24 hours** and survive a
+restart or a redeploy (from version 1.9.0):
+
+- A job that had not reached its send click when the service stopped is **queued again under the same `jobId`** and
+  runs after the restart.
+- A job that was at its send click becomes `Failed` with `send_unconfirmed: ...` (it may have gone out; never retried),
+  except a private reply the service had already recorded as sent, which stays `Sent`.
+- During a redeploy the new instance runs no job until the old one has stopped, so nothing is sent twice.
+
+A job that cannot be saved is not queued: `503` with `error`, and nothing is sent. Scan jobs are still kept in memory
+only and are lost on a restart.
 
 ### Health
 
@@ -479,8 +489,10 @@ showed. A login saves each screen that waits for you (a code, an approval, a CAP
 There is **no idempotency key**: two requests with the same text send two messages.
 
 - Retry only for the errors marked "retry" above.
-- Never resend because polling timed out or because `GET /jobs/{id}` returned 404 after a server restart.
-  The message may already have been sent. Treat that as "unknown" and let a human check the conversation.
+- Never resend because polling timed out or because `GET /jobs/{id}` returned 404 (from 1.9.0 a send job answers
+  for 24 hours, restarts included, so a 404 means a wrong ID or a job older than a day). The message may already have
+  been sent. Treat that as "unknown" and let a human check the conversation.
+- `send_unconfirmed` is never retried automatically, for the same reason.
 - `Sent` means the reply was typed and Enter (or, for a private reply, Send Message) was pressed without an error, and
   for a private reply that the dialog closed or emptied. It is not a delivery or read receipt.
 - A private reply (with `commentId`) can never be sent twice for the same comment: the service remembers it (in the

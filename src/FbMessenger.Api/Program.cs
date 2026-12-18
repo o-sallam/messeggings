@@ -64,7 +64,10 @@ try
     builder.Services.AddSingleton(sp => new PostStore(sp.GetRequiredService<StateStorage>().Documents));
     builder.Services.AddSingleton<FacebookAutomation>();
     builder.Services.AddSingleton<LoginService>();
-    builder.Services.AddSingleton<JobQueue>();
+    builder.Services.AddSingleton<SendJobStore>();
+    builder.Services.AddSingleton<SendJobFactory>();
+    builder.Services.AddSingleton(sp => new JobQueue(sp.GetRequiredService<SendJobStore>(),
+        sp.GetRequiredService<SendJobFactory>(), sp.GetRequiredService<PostStore>(), sp.GetRequiredService<ILogger<JobQueue>>()));
     builder.Services.AddHostedService<JobWorker>();
 
     builder.Services.AddCors(options =>

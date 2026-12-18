@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ApiExplorer;
+using FbMessenger.Api.Services;
 using FbMessenger.Automation;
 
 namespace FbMessenger.Api.Controllers;
@@ -13,10 +14,22 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.8.0";
+    public const string Version = "1.9.0";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.9.0",
+            date = "2026-12-18",
+            changes = new[]
+            {
+                "Message and public-reply jobs are saved in the database (24 h) at every step: GET /api/Messages/jobs/{id} and /api/Comments/jobs/{id} answer across restarts and redeploys. After a restart a send that had not reached its send click is queued again under the same jobId; one that was at its send click becomes Failed with send_unconfirmed (never sent twice), unless it is a private reply already recorded as sent (Sent). A send job that cannot be saved is refused with 503 and nothing is sent.",
+                "During a redeploy the new instance runs no job until the old one has stopped (a heartbeat in the database), and a stopping instance starts no new job.",
+                "A comment scan stops loading when a message or reply has waited 2 minutes behind it, and returns what it read (complete false, the reason in notes).",
+                "GET /api/info has queue: the running job (with a send's stage) and the number of queued sends and scans."
+            }
+        },
         new
         {
             version = "1.8.0",
@@ -35,7 +48,7 @@ public class InfoController : ControllerBase
                 "Loading more comments finds the \"View more comments\" / \"View N replies\" control in the page itself: Playwright's role search took about a minute per round in a reel's panel with hundreds of comments.",
                 "Less browser memory in jobs (a full scan of a reel with 300+ comments ran the container out of memory and restarted it): pictures and fonts are not downloaded, and Chromium runs without a GPU process or per-site renderers. Job error screenshots show grey boxes for pictures.",
                 "A scan's profile look-ups (numeric IDs of new commenters) leave the post's page first and use the same tab (a second tab next to a big reel ran out of memory), and take at most 90 s per scan (20 s each).",
-                "A scan stops loading when the container's used (anonymous) memory reaches 80% of its limit, and returns what it read (complete false, the reason in notes), instead of being killed with the whole service. GET /api/info memory shows containerAnonMb; the limit is the lower of memory.max and memory.high."
+                "A scan stops loading when the container's used (anonymous) memory reaches 70% of its limit, and returns what it read (complete false, the reason in notes), instead of being killed with the whole service. GET /api/info memory shows containerAnonMb; the limit is the lower of memory.max and memory.high."
             }
         },
         new
@@ -205,10 +218,13 @@ public class InfoController : ControllerBase
     private readonly IConfiguration _configuration;
     private readonly StateStorage _storage;
     private readonly SessionManager _session;
+    private readonly JobQueue _queue;
 
     public InfoController(
-        IApiDescriptionGroupCollectionProvider apiExplorer, IConfiguration configuration, StateStorage storage, SessionManager session)
+        IApiDescriptionGroupCollectionProvider apiExplorer, IConfiguration configuration, StateStorage storage, SessionManager session,
+        JobQueue queue)
     {
+        _queue = queue;
         _apiExplorer = apiExplorer;
         _configuration = configuration;
         _storage = storage;
@@ -238,6 +254,7 @@ public class InfoController : ControllerBase
             startedAtUtc = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime(),
             storage = _storage.Status.ToView(),
             activity = _session.Activity,
+            queue = _queue.Snapshot(),
             memory = MemoryInfo.Container() is var (used, limit)
                 ? new { containerUsedMb = used, containerAnonMb = MemoryInfo.AnonMb(), containerLimitMb = limit }
                 : null,

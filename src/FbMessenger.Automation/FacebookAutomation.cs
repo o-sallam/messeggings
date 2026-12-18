@@ -125,8 +125,11 @@ public class FacebookAutomation
     private static readonly TimeSpan MaxCommentScanTime = TimeSpan.FromMinutes(12);
     private const int MaxCommentsLimit = 3000;
     private static readonly TimeSpan PageReadLimit = TimeSpan.FromSeconds(45);
+    // A scan stops loading when a message has waited this long behind it.
+    private static readonly TimeSpan MaxSendWaitBehindScan = TimeSpan.FromMinutes(2);
+
     // A scan stops loading when anonymous memory fills this share of the container's limit.
-    private const double MemoryStopShare = 0.8;
+    private const double MemoryStopShare = 0.7;
     private const int MaxProfileLookupsPerScan = 15;
     private static readonly TimeSpan MaxLookupTimePerScan = TimeSpan.FromSeconds(90);
     private const int MaxFeedScrolls = 30;
@@ -681,6 +684,8 @@ public class FacebookAutomation
             throw new InvalidOperationException("The private reply dialog has no 'Send Message' button. Nothing was sent.");
         }
 
+        // The point of no return: recorded before the click, so a restart never sends it a second time.
+        await SendCheckpoint.CommitAsync();
         try
         {
             await send.ClickAsync(new() { Timeout = 10000, NoWaitAfter = true });
@@ -1280,6 +1285,13 @@ public class FacebookAutomation
                 if (inReelViewer && VideoIdOf(page.Url) != videoId)
                 {
                     stop = $"the reel viewer moved on to {page.Url}; stopped loading";
+                    break;
+                }
+
+                // A message or reply waiting behind this scan goes first (the queue runs one browser job at a time).
+                if (SendQueueSignal.Waited() is { } waited && waited > MaxSendWaitBehindScan)
+                {
+                    stop = $"stopped to let a waiting message go first (it waited {waited.TotalSeconds:0}s); scan again for more";
                     break;
                 }
 
@@ -2604,6 +2616,9 @@ public class FacebookAutomation
     private async Task TypeAndSubmitAsync(ILocator box, string message, bool clickFirst)
     {
         await TypeAsync(box, message, clickFirst);
+
+        // The point of no return: recorded before Enter, so a restart never sends it a second time.
+        await SendCheckpoint.CommitAsync();
         await box.PressAsync("Enter");
         _pacer.RecordSent();
 
