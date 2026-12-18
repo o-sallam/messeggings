@@ -23,6 +23,8 @@ public class InfoController : ControllerBase
             date = "2026-12-18",
             changes = new[]
             {
+                "Fixed: a private reply failed with \"Locator.ClickAsync: Timeout 10000ms\" at \"open the private reply dialog\" although Facebook had opened the dialog (the click kept waiting for a page change). A click that times out now checks whether the dialog (or the reply box) opened, and never repeats the click. The same for Send Message (an unconfirmed send is still never retried).",
+                "GET /api/info shows the container's memory (memory.containerUsedMb / containerLimitMb); a comment scan logs and notes it. The browser no longer downloads video (a reel's player), which was the bulk of its memory.",
                 "GET /api/session/screenshot always returns a screenshot, with or without a login in progress (it used to answer 404 \"No login is in progress\"). X-Screenshot-Source tells where it comes from: login (the login browser), job (the browser of the job running now), idle-browser (no job: the saved profile is opened on Facebook's home page), latest-saved (the browser could not be reached: the newest saved screenshot). X-Screenshot-Url is the page shown; X-Logged-In says if the idle browser is logged in.",
                 "Fixed: a comment scan of a post with many comments (a reel with ~700) stopped early and left hundreds out. Comments are now accumulated over the loading rounds (a read no longer replaces the earlier ones, so comments Facebook unmounts while scrolling are kept), loading goes on for up to 400 rounds / 12 minutes and gives up only after 5 rounds with nothing new, and comments are switched from \"Most relevant\" to \"All comments\" first.",
                 "maxComments / maxCommentsPerPost go up to 3000 (were 500).",
@@ -210,6 +212,7 @@ public class InfoController : ControllerBase
             commit = Environment.GetEnvironmentVariable("RAILWAY_GIT_COMMIT_SHA") is { Length: >= 7 } sha ? sha[..7] : null,
             startedAtUtc = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime(),
             storage = _storage.Status.ToView(),
+            memory = MemoryInfo.Container() is var (used, limit) ? new { containerUsedMb = used, containerLimitMb = limit } : null,
             rules = new
             {
                 defaultPageId = _configuration["Facebook:DefaultPageId"],

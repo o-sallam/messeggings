@@ -599,7 +599,19 @@ public class FacebookAutomation
         step("open the private reply dialog");
         var dialogsBefore = await page.Locator("[role=dialog]").CountAsync();
         await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
-        await page.Locator("[data-fbm-action='send']").First.ClickAsync(new() { Timeout = 10000 });
+        // Facebook can open the dialog and still keep the click "waiting" (a page change it makes at the same time), so a
+        // click that times out is not a failure by itself: what counts is whether the dialog opened. The click is
+        // never repeated.
+        try
+        {
+            await page.Locator("[data-fbm-action='send']").First.ClickAsync(new() { Timeout = 10000, NoWaitAfter = true });
+        }
+        catch (TimeoutException ex)
+        {
+            _logger.LogWarning("Private reply to comment {CommentId}: the click on 'Send message' timed out ({Error}); checking whether the dialog opened",
+                commentId, ex.Message.Split('\n')[0]);
+        }
+
         var dialog = await WaitForPrivateReplyDialogAsync(page, dialogsBefore)
             ?? throw new InvalidOperationException(
                 $"Clicked 'Send message' under comment {commentId}, but no private reply dialog opened. Nothing was sent.");
@@ -647,7 +659,17 @@ public class FacebookAutomation
             throw new InvalidOperationException("The private reply dialog has no 'Send Message' button. Nothing was sent.");
         }
 
-        await send.ClickAsync(new() { Timeout = 10000 });
+        try
+        {
+            await send.ClickAsync(new() { Timeout = 10000, NoWaitAfter = true });
+        }
+        catch (TimeoutException ex)
+        {
+            // The click may have gone through (the page changes while sending). Treated as clicked: the check below
+            // says whether the dialog closed, and a send that cannot be confirmed is never retried.
+            _logger.LogWarning("Private reply to comment {CommentId}: the click on 'Send Message' timed out ({Error}); treated as clicked",
+                commentId, ex.Message.Split('\n')[0]);
+        }
 
         // Clicked: from here the message may be out. Counted and recorded now, so a retry can never send it twice.
         _pacer.RecordSent();
@@ -906,7 +928,16 @@ public class FacebookAutomation
         }
 
         await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
-        await page.Locator("[data-fbm-action='reply']").First.ClickAsync(new() { Timeout = 10000 });
+        try
+        {
+            await page.Locator("[data-fbm-action='reply']").First.ClickAsync(new() { Timeout = 10000, NoWaitAfter = true });
+        }
+        catch (TimeoutException ex)
+        {
+            // The click may have opened the reply box all the same: what counts is whether a box is open.
+            _logger.LogWarning("Reply to comment {CommentId}: the click on 'Reply' timed out ({Error}); checking for the reply box",
+                commentId, ex.Message.Split('\n')[0]);
+        }
 
         var box = await WaitForReplyBoxAsync(page);
 
@@ -1157,7 +1188,8 @@ public class FacebookAutomation
                 stalls = 0;
                 if (rounds % 10 == 0)
                 {
-                    _logger.LogInformation("Loading comments of post {PostId}: {Count} so far (round {Round})", postId, seen.Count, rounds);
+                    _logger.LogInformation("Loading comments of post {PostId}: {Count} so far (round {Round}); {Memory}",
+                        postId, seen.Count, rounds, MemoryInfo.Describe());
                 }
 
                 continue;
@@ -1178,8 +1210,8 @@ public class FacebookAutomation
 
         var comments = seen.Values.ToList();
         notes.Add(expected is { } n
-            ? $"Read {comments.Count} comments after {rounds} loads; Facebook says {n} (replies count in that number{(includeReplies ? "" : "; includeReplies is off")})"
-            : $"Read {comments.Count} comments after {rounds} loads");
+            ? $"Read {comments.Count} comments after {rounds} loads in {(DateTime.UtcNow - started).TotalSeconds:0}s; Facebook says {n} (replies count in that number{(includeReplies ? "" : "; includeReplies is off")}); {MemoryInfo.Describe()}"
+            : $"Read {comments.Count} comments after {rounds} loads in {(DateTime.UtcNow - started).TotalSeconds:0}s; {MemoryInfo.Describe()}");
 
         var result = new List<ScannedComment>();
         foreach (var raw in comments.Take(maxComments))
@@ -1251,8 +1283,12 @@ public class FacebookAutomation
             var item = await FirstOnScreenAsync(page, entry);
             if (item is null)
             {
+                var shown = await page.EvaluateAsync<string[]>(@"() => [...document.querySelectorAll('[role=menuitem],[role=menuitemradio],[role=option],[role=menu] [role=button]')]
+                    .filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; })
+                    .slice(0, 8).map(e => (e.innerText || e.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ').slice(0, 60))");
                 await page.Keyboard.PressAsync("Escape");
-                notes.Add($"Comment order '{current}': the 'All comments' entry was not found");
+                notes.Add($"Comment order '{current}': the 'All comments' entry was not found; the menu showed: " +
+                    (shown.Length > 0 ? string.Join(" | ", shown) : "nothing"));
                 return;
             }
 
@@ -1626,6 +1662,9 @@ public class FacebookAutomation
         {
             using var playwright = await Playwright.CreateAsync();
             var context = await _sessionManager.OpenAuthenticatedContextAsync(playwright);
+            // Video is never needed to read or reply to comments, and a reel's player streams it all the time: left
+            // out, the browser uses far less memory (the container is restarted, and the job lost, when it runs out).
+            await context.RouteAsync("**/*", route => route.Request.ResourceType == "media" ? route.AbortAsync() : route.ContinueAsync());
             var page = await GetPageAsync(context);
             _sessionManager.LivePage = page;
 
