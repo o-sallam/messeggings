@@ -330,7 +330,14 @@ public class SessionManager
         {
             "--disable-blink-features=AutomationControlled",
             // Docker gives /dev/shm only 64 MB by default, which crashes Chromium tabs.
-            "--disable-dev-shm-usage"
+            "--disable-dev-shm-usage",
+            // Less memory (the container's limit is under 1 GB, and a reel with hundreds of comments used to reach it,
+            // which restarts the service): no GPU process, no extra renderer per site, no audio.
+            "--disable-gpu",
+            "--disable-site-isolation-trials",
+            "--disable-features=IsolateOrigins,site-per-process,Translate,MediaRouter,OptimizationHints",
+            "--renderer-process-limit=2",
+            "--mute-audio"
         };
         if (Storage.Profiles is not null)
         {

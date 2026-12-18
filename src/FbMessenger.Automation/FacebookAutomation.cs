@@ -1970,9 +1970,13 @@ public class FacebookAutomation
         {
             using var playwright = await Playwright.CreateAsync();
             var context = await _sessionManager.OpenAuthenticatedContextAsync(playwright);
-            // Video is never needed to read or reply to comments, and a reel's player streams it all the time: left
-            // out, the browser uses far less memory (the container is restarted, and the job lost, when it runs out).
-            await context.RouteAsync("**/*", route => route.Request.ResourceType == "media" ? route.AbortAsync() : route.ContinueAsync());
+            // Video, pictures and fonts are never needed to read or reply to comments (a reel's player streams all the
+            // time; hundreds of comments bring hundreds of profile pictures): left out, the browser uses far less
+            // memory (the container is restarted, and the job lost, when it runs out). Error screenshots of jobs show
+            // grey boxes for pictures; GET /api/session/screenshot without a job still shows them.
+            await context.RouteAsync("**/*", route => route.Request.ResourceType is "media" or "image" or "font"
+                ? route.AbortAsync()
+                : route.ContinueAsync());
             var page = await GetPageAsync(context);
             _sessionManager.LivePage = page;
 

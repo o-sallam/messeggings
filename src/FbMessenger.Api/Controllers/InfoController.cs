@@ -32,7 +32,8 @@ public class InfoController : ControllerBase
                 "Faster scans: the login is checked on Facebook's home page at most every 10 minutes (a job that meets a login screen fails as not logged in and the next one checks again); no 8-second wait for comments in the reel viewer before its panel is opened; authors of comments already known are not looked up again; nothing is saved when a scan found nothing new; a post with no comments saves at most one comments-empty screenshot per 30 minutes.",
                 "maxComments and maxCommentsPerPost go up to 3000.",
                 "Large comment lists: each loading round reads only the comments not read yet (it re-read them all, which slowed a reel's panel with hundreds of comments more and more). A read the page does not answer within 45 s ends the scan with what was loaded (complete false, the reason in notes) instead of hanging the queue.",
-                "Loading more comments finds the \"View more comments\" / \"View N replies\" control in the page itself: Playwright's role search took about a minute per round in a reel's panel with hundreds of comments."
+                "Loading more comments finds the \"View more comments\" / \"View N replies\" control in the page itself: Playwright's role search took about a minute per round in a reel's panel with hundreds of comments.",
+                "Less browser memory in jobs (a full scan of a reel with 300+ comments ran the container out of memory and restarted it): pictures and fonts are not downloaded, and Chromium runs without a GPU process or per-site renderers. Job error screenshots show grey boxes for pictures."
             }
         },
         new
