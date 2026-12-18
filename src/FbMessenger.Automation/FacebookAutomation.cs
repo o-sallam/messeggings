@@ -125,6 +125,8 @@ public class FacebookAutomation
     private static readonly TimeSpan MaxCommentScanTime = TimeSpan.FromMinutes(12);
     private const int MaxCommentsLimit = 3000;
     private static readonly TimeSpan PageReadLimit = TimeSpan.FromSeconds(45);
+    // A scan stops loading when anonymous memory fills this share of the container's limit.
+    private const double MemoryStopShare = 0.8;
     private const int MaxProfileLookupsPerScan = 15;
     private static readonly TimeSpan MaxLookupTimePerScan = TimeSpan.FromSeconds(90);
     private const int MaxFeedScrolls = 30;
@@ -1242,6 +1244,7 @@ public class FacebookAutomation
 
             var started = DateTime.UtcNow;
             var pageStuck = false;
+            var memoryStop = false;
             var stalls = 0;
             var nothingToLoad = 0;
             var rounds = 0;
@@ -1277,6 +1280,15 @@ public class FacebookAutomation
                 if (inReelViewer && VideoIdOf(page.Url) != videoId)
                 {
                     stop = $"the reel viewer moved on to {page.Url}; stopped loading";
+                    break;
+                }
+
+                // Near the container's memory limit the host slows everything down and then kills the service (all
+                // jobs lost): stop loading and return what was read.
+                if (MemoryInfo.Pressure() is >= MemoryStopShare)
+                {
+                    stop = $"stopped near the memory limit ({MemoryInfo.Describe()}); the server needs more memory to load more of this post";
+                    memoryStop = true;
                     break;
                 }
 
@@ -1389,7 +1401,21 @@ public class FacebookAutomation
 
             // Profile look-ups open profile pages. The post's page (a reel's panel with hundreds of comments is large)
             // is left first and the look-ups use that same tab: a second tab next to it ran the container out of memory.
-            var needsLookup = comments.Any(raw => raw.Author.UserId is null && !knownIds.Contains(raw.CommentId) &&
+            if (memoryStop)
+            {
+                try
+                {
+                    await page.GotoAsync("about:blank", new() { Timeout = 15000 }); // give the post's memory back first
+                }
+                catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+                {
+                    // The browser is closed after the job anyway.
+                }
+
+                budget = new LookupBudget(0);
+            }
+
+            var needsLookup = !memoryStop && comments.Any(raw => raw.Author.UserId is null && !knownIds.Contains(raw.CommentId) &&
                                                   !(storedById.TryGetValue(raw.CommentId, out var o) && o.Author.UserId is not null));
             IPage? lookupPage = null;
             if (needsLookup && comments.Count > 0)

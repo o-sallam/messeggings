@@ -34,7 +34,8 @@ public class InfoController : ControllerBase
                 "Large comment lists: each loading round reads only the comments not read yet (it re-read them all, which slowed a reel's panel with hundreds of comments more and more). A read the page does not answer within 45 s ends the scan with what was loaded (complete false, the reason in notes) instead of hanging the queue.",
                 "Loading more comments finds the \"View more comments\" / \"View N replies\" control in the page itself: Playwright's role search took about a minute per round in a reel's panel with hundreds of comments.",
                 "Less browser memory in jobs (a full scan of a reel with 300+ comments ran the container out of memory and restarted it): pictures and fonts are not downloaded, and Chromium runs without a GPU process or per-site renderers. Job error screenshots show grey boxes for pictures.",
-                "A scan's profile look-ups (numeric IDs of new commenters) leave the post's page first and use the same tab (a second tab next to a big reel ran out of memory), and take at most 90 s per scan (20 s each)."
+                "A scan's profile look-ups (numeric IDs of new commenters) leave the post's page first and use the same tab (a second tab next to a big reel ran out of memory), and take at most 90 s per scan (20 s each).",
+                "A scan stops loading when the container's used (anonymous) memory reaches 80% of its limit, and returns what it read (complete false, the reason in notes), instead of being killed with the whole service. GET /api/info memory shows containerAnonMb; the limit is the lower of memory.max and memory.high."
             }
         },
         new
@@ -237,7 +238,9 @@ public class InfoController : ControllerBase
             startedAtUtc = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime(),
             storage = _storage.Status.ToView(),
             activity = _session.Activity,
-            memory = MemoryInfo.Container() is var (used, limit) ? new { containerUsedMb = used, containerLimitMb = limit } : null,
+            memory = MemoryInfo.Container() is var (used, limit)
+                ? new { containerUsedMb = used, containerAnonMb = MemoryInfo.AnonMb(), containerLimitMb = limit }
+                : null,
             rules = new
             {
                 defaultPageId = _configuration["Facebook:DefaultPageId"],
