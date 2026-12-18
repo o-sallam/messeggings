@@ -81,6 +81,9 @@ public class SessionManager
     /// </summary>
     public IPage? LivePage { get; set; }
 
+    /// <summary>What the running browser job is doing right now (shown by GET /api/info), to see where a slow job is.</summary>
+    public volatile string? Activity;
+
     /// <summary>
     /// A screenshot of Facebook in the saved profile with no job or login running: opens the profile headlessly, loads
     /// Facebook's home page (never requires a login: a login screen is a valid answer) and captures it. The caller

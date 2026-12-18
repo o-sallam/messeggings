@@ -183,12 +183,15 @@ public class InfoController : ControllerBase
     private readonly IApiDescriptionGroupCollectionProvider _apiExplorer;
     private readonly IConfiguration _configuration;
     private readonly StateStorage _storage;
+    private readonly SessionManager _session;
 
-    public InfoController(IApiDescriptionGroupCollectionProvider apiExplorer, IConfiguration configuration, StateStorage storage)
+    public InfoController(
+        IApiDescriptionGroupCollectionProvider apiExplorer, IConfiguration configuration, StateStorage storage, SessionManager session)
     {
         _apiExplorer = apiExplorer;
         _configuration = configuration;
         _storage = storage;
+        _session = session;
     }
 
     [HttpGet]
@@ -213,6 +216,7 @@ public class InfoController : ControllerBase
             commit = Environment.GetEnvironmentVariable("RAILWAY_GIT_COMMIT_SHA") is { Length: >= 7 } sha ? sha[..7] : null,
             startedAtUtc = System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime(),
             storage = _storage.Status.ToView(),
+            activity = _session.Activity,
             memory = MemoryInfo.Container() is var (used, limit) ? new { containerUsedMb = used, containerLimitMb = limit } : null,
             rules = new
             {

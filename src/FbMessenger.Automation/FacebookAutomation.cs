@@ -1087,7 +1087,10 @@ public class FacebookAutomation
         int timeoutSec, LookupBudget budget)
     {
         var notes = new List<string>();
+        void Say(string what) => _sessionManager.Activity = $"scan {postId}: {what} ({DateTime.UtcNow:HH:mm:ss}Z)";
+        Say("opening the post");
         await OpenCommentsAsync(page, pageId, postId, commentId: null, timeoutSec, notes);
+        Say("post opened");
 
         // The reel or video the post opened as. The reel viewer can move to the next reel; its comments are not
         // this post's, so loading stops if that happens.
@@ -1131,6 +1134,7 @@ public class FacebookAutomation
         }
 
         // Facebook's default order ("Most relevant") hides comments it ranks low; "All comments" shows every one.
+        Say("switching to all comments");
         await TryShowAllCommentsAsync(page, notes);
 
         // The comments seen so far, in the order first seen. A round's read replaces nothing: the comments panel may
@@ -1150,6 +1154,7 @@ public class FacebookAutomation
             return added;
         }
 
+        Say("first read");
         AddSeen(await ReadOwnCommentsAsync());
         var expected = await ExpectedCommentCountAsync(page);
         var started = DateTime.UtcNow;
@@ -1169,7 +1174,9 @@ public class FacebookAutomation
                 break;
             }
 
+            Say($"round {rounds}: {seen.Count} comments, loading more");
             var loaded = await LoadMoreCommentsAsync(page, includeReplies);
+            Say($"round {rounds}: {seen.Count} comments, reading");
             if (!loaded)
             {
                 // Nothing to click and the panel did not scroll: maybe the next comments are still on their way.
@@ -1208,6 +1215,7 @@ public class FacebookAutomation
             await Human.PauseAsync(1500, 2500);
         }
 
+        Say($"loaded {seen.Count} comments; looking up authors and saving");
         var comments = seen.Values.ToList();
         notes.Add(expected is { } n
             ? $"Read {comments.Count} comments after {rounds} loads in {(DateTime.UtcNow - started).TotalSeconds:0}s; Facebook says {n} (replies count in that number{(includeReplies ? "" : "; includeReplies is off")}); {MemoryInfo.Describe()}"
@@ -1701,6 +1709,7 @@ public class FacebookAutomation
             finally
             {
                 _sessionManager.LivePage = null;
+                _sessionManager.Activity = null;
                 await context.CloseAsync();
 
                 // With a database, the used login is saved there now and then (never throws).
