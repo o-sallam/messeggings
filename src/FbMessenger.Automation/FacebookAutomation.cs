@@ -1214,6 +1214,7 @@ public class FacebookAutomation
             : $"Read {comments.Count} comments after {rounds} loads in {(DateTime.UtcNow - started).TotalSeconds:0}s; {MemoryInfo.Describe()}");
 
         var result = new List<ScannedComment>();
+        var toRecord = new List<(CommentAuthor Author, string PostId, string CommentId)>();
         foreach (var raw in comments.Take(maxComments))
         {
             // Profile lookups open pages, so a scan does only a few; the rest keep their username.
@@ -1221,11 +1222,14 @@ public class FacebookAutomation
             var byPage = IsPage(author, pageId);
             if (!byPage && (author.UserId ?? author.Username) is not null)
             {
-                _commenters.Record(pageId, author, storyId ?? postId, raw.CommentId);
+                toRecord.Add((author, storyId ?? postId, raw.CommentId));
             }
 
             result.Add(new ScannedComment(raw.CommentId, raw.ParentCommentId, author, raw.Text, byPage));
         }
+
+        // One save for all the commenters (not one per comment: each save writes the whole list to the database).
+        _commenters.RecordMany(pageId, toRecord);
 
         var type = inReelViewer ? "reel" : videoId is not null ? "video" : null;
         _posts.SaveComments(pageId, postId, storyId, videoId, result, type);

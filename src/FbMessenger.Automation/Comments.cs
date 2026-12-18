@@ -249,37 +249,70 @@ public sealed class CommenterRegistry
 
     public Commenter Record(string pageId, CommentAuthor author, string postId, string commentId)
     {
+        lock (_lock)
+        {
+            var all = Load();
+            var entry = RecordUnlocked(all, pageId, author, postId, commentId);
+            Save(all);
+            return Copy(entry);
+        }
+    }
+
+    /// <summary>
+    /// Records many commenters with one save. A scan of a post with hundreds of comments would otherwise write the
+    /// whole list to the database once per comment, which takes minutes.
+    /// </summary>
+    public void RecordMany(string pageId, IEnumerable<(CommentAuthor Author, string PostId, string CommentId)> seen)
+    {
+        lock (_lock)
+        {
+            var all = Load();
+            var any = false;
+            foreach (var (author, postId, commentId) in seen)
+            {
+                if (author.UserId is null && author.Username is null)
+                {
+                    continue;
+                }
+
+                RecordUnlocked(all, pageId, author, postId, commentId);
+                any = true;
+            }
+
+            if (any)
+            {
+                Save(all);
+            }
+        }
+    }
+
+    private static Commenter RecordUnlocked(List<Commenter> all, string pageId, CommentAuthor author, string postId, string commentId)
+    {
         if (author.UserId is null && author.Username is null)
         {
             throw new ArgumentException("A commenter needs a user ID or a username");
         }
 
-        lock (_lock)
+        var now = DateTime.UtcNow;
+        var entry = FindUnlocked(all, pageId, author.UserId) ?? FindUnlocked(all, pageId, author.Username);
+        if (entry is null)
         {
-            var all = Load();
-            var now = DateTime.UtcNow;
-            var entry = FindUnlocked(all, pageId, author.UserId) ?? FindUnlocked(all, pageId, author.Username);
-            if (entry is null)
-            {
-                entry = new Commenter { PageId = pageId, FirstSeenUtc = now };
-                all.Add(entry);
-            }
-
-            entry.UserId = author.UserId ?? entry.UserId;
-            entry.Username = author.Username ?? entry.Username;
-            entry.Name = string.IsNullOrWhiteSpace(author.Name) ? entry.Name : author.Name;
-            entry.LastPostId = postId;
-            entry.LastCommentId = commentId;
-            entry.LastSeenUtc = now;
-
-            // A username seen first and its numeric ID seen later can leave two entries for one person: merge them.
-            all.RemoveAll(other => !ReferenceEquals(other, entry) && other.PageId == pageId &&
-                                   ((entry.UserId is not null && other.UserId == entry.UserId) ||
-                                    (entry.Username is not null && SameName(other.Username, entry.Username))));
-
-            Save(all);
-            return Copy(entry);
+            entry = new Commenter { PageId = pageId, FirstSeenUtc = now };
+            all.Add(entry);
         }
+
+        entry.UserId = author.UserId ?? entry.UserId;
+        entry.Username = author.Username ?? entry.Username;
+        entry.Name = string.IsNullOrWhiteSpace(author.Name) ? entry.Name : author.Name;
+        entry.LastPostId = postId;
+        entry.LastCommentId = commentId;
+        entry.LastSeenUtc = now;
+
+        // A username seen first and its numeric ID seen later can leave two entries for one person: merge them.
+        all.RemoveAll(other => !ReferenceEquals(other, entry) && other.PageId == pageId &&
+                               ((entry.UserId is not null && other.UserId == entry.UserId) ||
+                                (entry.Username is not null && SameName(other.Username, entry.Username))));
+        return entry;
     }
 
     /// <summary>Finds a commenter of the page by numeric ID or by username.</summary>
