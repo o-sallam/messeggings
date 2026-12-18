@@ -1281,7 +1281,18 @@ public class FacebookAutomation
 
                 rounds++;
                 Say($"round {rounds}: {seen.Count} comments, loading more");
-                var loaded = await LoadMoreCommentsAsync(page, includeReplies);
+                bool loaded;
+                try
+                {
+                    loaded = await LoadMoreCommentsAsync(page, includeReplies);
+                }
+                catch (TimeoutException)
+                {
+                    stop = $"the page stopped answering ({PageReadLimit.TotalSeconds:0}s to find more comments; {MemoryInfo.Describe()}); stopped with what was loaded";
+                    pageStuck = true;
+                    break;
+                }
+
                 if (loaded)
                 {
                     nothingToLoad = 0;
@@ -2396,14 +2407,16 @@ public class FacebookAutomation
     /// </summary>
     private async Task<bool> LoadMoreCommentsAsync(IPage page, bool includeReplies)
     {
-        if (await ClickLoadMoreAsync(page, includeReplies))
+        var click = await ClickLoadMoreAsync(page, includeReplies);
+        if (click == LoadMoreClick.Clicked)
         {
             return true;
         }
 
-        if (!await page.EvaluateAsync<bool>(ScrollCommentsScript))
+        if (!await page.EvaluateAsync<bool>(ScrollCommentsScript).WaitAsync(PageReadLimit))
         {
-            return false;
+            // A control that is there but could not be clicked is not the end of the comments.
+            return click == LoadMoreClick.Failed;
         }
 
         await Human.PauseAsync(1500, 3000); // let the next comments load
@@ -2454,42 +2467,56 @@ public class FacebookAutomation
         return comments;
     }
 
-    /// <summary>Clicks one visible "View more comments" (or "View replies") control. False when there is none.</summary>
-    private async Task<bool> ClickLoadMoreAsync(IPage page, bool includeReplies)
+    // Finds one shown "View more comments" control (else, with replies, one "View N replies") by its label and marks it
+    // data-fbm-more="1"; returns its label, or null when there is none. Done in the page: Playwright's role locators
+    // compute the accessible name of every button, which took about a minute per round in a reel's panel with
+    // hundreds of comments (each with its own Like and Reply buttons).
+    private const string MarkLoadMoreScript = @"([more, replies]) => {
+      const reMore = new RegExp(more, 'i');
+      const reReplies = replies ? new RegExp(replies, 'i') : null;
+      for (const e of document.querySelectorAll('[data-fbm-more]')) e.removeAttribute('data-fbm-more');
+      const labelOf = e => (e.getAttribute('aria-label') || e.textContent || '').trim().replace(/\s+/g, ' ');
+      let reply = null;
+      for (const e of document.querySelectorAll('[role=button], [role=link], a[href]')) {
+        const label = labelOf(e);
+        if (!label || label.length > 80) continue;
+        const isMore = reMore.test(label);
+        if (!isMore && !(reReplies && !reply && reReplies.test(label))) continue;
+        const r = e.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0)) continue;
+        if (isMore) { e.setAttribute('data-fbm-more', '1'); return label; }
+        reply = e;
+      }
+      if (!reply) return null;
+      reply.setAttribute('data-fbm-more', '1');
+      return labelOf(reply);
+    }";
+
+    private enum LoadMoreClick { None, Clicked, Failed }
+
+    /// <summary>Clicks one shown "View more comments" (or "View replies") control.</summary>
+    private async Task<LoadMoreClick> ClickLoadMoreAsync(IPage page, bool includeReplies)
     {
-        var controls = new List<ILocator>
+        var label = await page.EvaluateAsync<string?>(MarkLoadMoreScript,
+            new object?[] { MoreCommentsName.ToString(), includeReplies ? MoreRepliesName.ToString() : null }).WaitAsync(PageReadLimit);
+        if (label is null)
         {
-            page.GetByRole(AriaRole.Button, new() { NameRegex = MoreCommentsName })
-                .Or(page.GetByRole(AriaRole.Link, new() { NameRegex = MoreCommentsName }))
-        };
-        if (includeReplies)
-        {
-            controls.Add(page.GetByRole(AriaRole.Button, new() { NameRegex = MoreRepliesName }));
+            return LoadMoreClick.None;
         }
 
-        foreach (var control in controls)
+        await Human.PauseAsync(_pacing.ActionDelayMinMs / 2, _pacing.ActionDelayMaxMs / 2);
+        try
         {
-            var first = control.First;
-            if (await first.CountAsync() == 0 || !await first.IsVisibleAsync())
-            {
-                continue;
-            }
-
-            await Human.PauseAsync(_pacing.ActionDelayMinMs, _pacing.ActionDelayMaxMs);
-            try
-            {
-                await first.ClickAsync(new() { Timeout = 10000 });
-            }
-            catch (TimeoutException)
-            {
-                continue;
-            }
-
-            await Human.PauseAsync(1500, 3000); // let the new comments render
-            return true;
+            await page.Locator("[data-fbm-more='1']").First.ClickAsync(new() { Timeout = 10000, NoWaitAfter = true });
+        }
+        catch (Exception ex) when (ex is TimeoutException or PlaywrightException)
+        {
+            _logger.LogInformation("Could not click '{Label}': {Error}", label, ex.Message.Split('\n')[0]);
+            return LoadMoreClick.Failed;
         }
 
-        return false;
+        await Human.PauseAsync(1500, 3000); // let the new comments render
+        return LoadMoreClick.Clicked;
     }
 
     /// <summary>
