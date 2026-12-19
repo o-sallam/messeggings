@@ -13,9 +13,9 @@ public class PacingOptions
     public int ActionDelayMaxMs { get; set; } = 4000;
     public int KeyDelayMinMs { get; set; } = 60;      // delay between typed characters
     public int KeyDelayMaxMs { get; set; } = 180;
-    public int GapMinSec { get; set; } = 60;          // minimum wait between two sends
-    public int GapMaxSec { get; set; } = 180;
-    public int MaxSendsPerDay { get; set; } = 30;     // 0 or less = no daily limit
+    public int GapMinSec { get; set; } = 1;           // minimum wait between two sends
+    public int GapMaxSec { get; set; } = 3;
+    public int MaxSendsPerDay { get; set; } = 0;      // 0 or less = no daily limit (the default)
 }
 
 public static class Human

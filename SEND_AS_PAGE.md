@@ -59,9 +59,9 @@ curl http://localhost:5117/api/Messages/jobs/<jobId>
     "ActionDelayMaxMs": 4000,
     "KeyDelayMinMs": 60,
     "KeyDelayMaxMs": 180,
-    "GapMinSec": 60,
-    "GapMaxSec": 180,
-    "MaxSendsPerDay": 30
+    "GapMinSec": 1,
+    "GapMaxSec": 3,
+    "MaxSendsPerDay": 0
   }
 }
 ```

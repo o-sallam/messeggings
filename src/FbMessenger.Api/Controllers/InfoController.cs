@@ -14,10 +14,19 @@ namespace FbMessenger.Api.Controllers;
 [Route("api/info")]
 public class InfoController : ControllerBase
 {
-    public const string Version = "1.9.0";
+    public const string Version = "1.9.1";
 
     private static readonly object[] Changelog =
     {
+        new
+        {
+            version = "1.9.1",
+            date = "2026-12-19",
+            changes = new[]
+            {
+                "No daily send limit by default (Facebook:Pacing:MaxSendsPerDay 0; set it above 0 to bring a cap back), and the gap between sends is 1-3 s instead of 60-180 s."
+            }
+        },
         new
         {
             version = "1.9.0",

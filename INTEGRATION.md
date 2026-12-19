@@ -54,13 +54,13 @@ Queued ──► Sending ──► Sent
 
 | Setting (default) | Effect |
 |-------------------|--------|
-| Gap between sends: 60–180 s (random) | After each send, the next one waits this long. |
+| Gap between sends: 1–3 s (random) | After each send, the next one waits this long. |
 | Typing: 60–180 ms per character | A 200-character reply takes about 25 s to type. |
 | Pauses before clicks: 1–4 s | A few seconds per send. |
-| Daily cap: 30 sends | After 30 sends in a day, jobs fail until the next day. |
+| Daily cap: none (`MaxSendsPerDay` 0) | Set `MaxSendsPerDay` above 0 to cap sends per day; past it, jobs fail until the next day. |
 
-So **one send takes about 1.5–4 minutes**, and jobs queue up: with 5 jobs queued, the last one may finish
-15+ minutes later. The settings can be changed on the server (`Facebook__Pacing__*` variables).
+So **one send takes about 15–60 seconds** (mostly typing), and jobs queue up: with 5 jobs queued, the last one may finish
+a few minutes later. The settings can be changed on the server (`Facebook__Pacing__*` variables).
 
 ---
 
@@ -699,7 +699,7 @@ async function waitForJob(jobId, maxWaitMs = 30 * 60 * 1000) {
 ## 10. Limits and risks to know
 
 - **One message at a time.** All sends share one Facebook session and one browser, so throughput is low
-  (roughly 15–40 per hour at default pacing, and at most the daily cap). This is not built for bulk messaging.
+  (roughly 60–200 per hour at default pacing, depending on message length). This is not built for bulk messaging.
 - **Jobs live in memory.** A server restart loses queued and finished jobs (the daily count, the commenters list,
   the saved posts, the screenshots and the Facebook login are kept in the database).
 - **Comments are read from Facebook's web page.** Finding comments, their authors and the Reply button depends on
